@@ -1296,12 +1296,24 @@ def load_overview_series(project_dir_or_root: Path, dash: Dict[str, Any], days: 
     today = str((dash or {}).get("date") or "")
     current = {"xhs": fg.get("xhs_fans"), "wx": fg.get("wx_fans"), "dy": fg.get("dy_fans"), "bili": fg.get("bili_fans")}
     if hasattr(metrics_store, "query_overview_bundle"):
-        return metrics_store.query_overview_bundle(mdir, current, today, limit_days=days, start_date=start_d)
-    return (
-        load_history_series(project_dir_or_root, days=days),
-        load_fans_net(project_dir_or_root, days=days),
-        load_fan_growth(project_dir_or_root, dash),
-    )
+        history, fans_net, growth = metrics_store.query_overview_bundle(mdir, current, today, limit_days=days, start_date=start_d)
+    else:
+        history = load_history_series(project_dir_or_root, days=days)
+        fans_net = load_fans_net(project_dir_or_root, days=days)
+        growth = load_fan_growth(project_dir_or_root, dash)
+    # Merge GZH 30-day daily net fans from social_platforms.json into fans_net so the 30d net fan chart displays 公众号 instead of B站
+    sp = (dash or {}).get("social_platforms") or {}
+    gzh_series = ((sp.get("gzh") or {}).get("fans_series_30d") or [])
+    if gzh_series:
+        gzh_by_date = {str(x.get("date") or ""): int(x.get("net") or 0) for x in gzh_series if x.get("date")}
+        by_dt = {r["date"]: r for r in fans_net if r.get("date")}
+        for dt, net_v in gzh_by_date.items():
+            if start_d and dt < start_d:
+                continue
+            if dt in by_dt:
+                by_dt[dt]["gzh"] = net_v
+                by_dt[dt]["total"] = sum(int(by_dt[dt].get(p) or 0) for p in ("xhs", "dy", "wx", "gzh"))
+    return history, fans_net, growth
 
 
 def _estimate_pending_age_hours(reg: Dict[str, Any], now_cst: datetime.datetime) -> Optional[float]:
@@ -1580,13 +1592,56 @@ def load_dashboard(data_root: Path) -> Dict[str, Any]:
     for v in videos:
         v["diagnosis"] = _build_video_diagnosis(v, bm_all)
 
-    acc_sum = (analysis or {}).get("account_summary") or {}
+    acc_sum = dict((analysis or {}).get("account_summary") or {})
+    social_data: Dict[str, Any] = {}
+    social_path = mdir / "social_platforms.json"
+    if social_path.is_file():
+        try:
+            social_data = json.loads(social_path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            social_data = {}
+    gzh_info = social_data.get("gzh") if isinstance(social_data.get("gzh"), dict) else {}
+    x_info = social_data.get("x") if isinstance(social_data.get("x"), dict) else {}
+    gzh_fans = int(gzh_info.get("fans") or 0)
+    x_fans = int(x_info.get("fans") or 0)
+    if gzh_info:
+        acc_sum["gzh"] = {
+            "status": gzh_info.get("status") or "ok",
+            "fans": gzh_fans,
+            "delta_30d": gzh_info.get("delta_30d") or 0,
+            "delta_7d": gzh_info.get("delta_7d") or 0,
+            "total_posts": gzh_info.get("total_posts") or len(gzh_info.get("items") or []),
+            "account_name": gzh_info.get("account_name") or "",
+        }
+    if x_info:
+        acc_sum["x"] = {
+            "status": x_info.get("status") or "ok",
+            "fans": x_fans,
+            "total_posts": x_info.get("total_posts") or len(x_info.get("items") or []),
+            "account_name": x_info.get("account_name") or "",
+        }
+
     xhs_fans = int(acc_sum.get("xhs", {}).get("fans") or 0)
     wx_fans = int(acc_sum.get("wx", {}).get("fans") or 0)
     dy_fans = int(acc_sum.get("dy", {}).get("fans") or 0)
     bili_fans = int(acc_sum.get("bili", {}).get("fans") or 0)
     fan_goal = _compute_fan_goal(xhs_fans, wx_fans, dy_fans, bili_fans)
+    fan_goal["gzh_fans"] = gzh_fans
+    fan_goal["x_fans"] = x_fans
+    fan_goal["total_fans"] = xhs_fans + wx_fans + dy_fans + gzh_fans + x_fans
     platform_stats = _build_platform_stats(videos, acc_sum, fan_goal)
+    platform_stats["gzh"] = {
+        "fans": gzh_fans,
+        "delta_30d": int(gzh_info.get("delta_30d") or 0),
+        "delta_7d": int(gzh_info.get("delta_7d") or 0),
+        "posts": int(gzh_info.get("total_posts") or len(gzh_info.get("items") or [])),
+        "status": gzh_info.get("status") or "ok",
+    }
+    platform_stats["x"] = {
+        "fans": x_fans,
+        "posts": int(x_info.get("total_posts") or len(x_info.get("items") or [])),
+        "status": x_info.get("status") or "ok",
+    }
     platform_health = {
         pk: {
             "status": (acc_sum.get(pk) or {}).get("status") or "ok",
@@ -1594,7 +1649,7 @@ def load_dashboard(data_root: Path) -> Dict[str, Any]:
             "stale": bool((acc_sum.get(pk) or {}).get("stale")),
             "stale_from": (acc_sum.get(pk) or {}).get("stale_from") or "",
         }
-        for pk in ("xhs", "wx", "dy", "bili")
+        for pk in ("xhs", "wx", "dy", "bili", "gzh", "x")
     }
 
     result = {
@@ -1609,6 +1664,7 @@ def load_dashboard(data_root: Path) -> Dict[str, Any]:
         "platform_health": platform_health,
         "fan_goal": fan_goal,
         "platform_stats": platform_stats,
+        "social_platforms": social_data,
         "alerts": analysis.get("alerts", []) if analysis else [],
         "directives": directives,
         "benchmarks": benchmarks,

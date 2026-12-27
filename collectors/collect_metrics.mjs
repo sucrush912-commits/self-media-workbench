@@ -141,11 +141,11 @@ function activeCooldown(platKey) {
   return null;
 }
 
-// 从 video_registry.json 读取平台过滤规则（抖音从视频5起算；B站从视频6起算，固定忽略旧稿与仅自己可见历史视频）
-let dyIgnoredIds = new Set(["7719041488932371889"]);
-let dyStartSec = Math.floor(new Date("2026-12-16T00:00:00+08:00").getTime() / 1000);
-let biliIgnoredIds = new Set(["BV1xyxk6YE5S", "BV1s7xq62EVg", "BV1P23CeDEup", "BV1464y1Q766", "BV1ee411p7m1", "BV1at411y7hX"]);
-let biliStartSec = Math.floor(new Date("2026-12-17T00:00:00+08:00").getTime() / 1000);
+// 从 video_registry.json 读取平台过滤规则（默认不过滤，按当前工作区配置生效）
+let dyIgnoredIds = new Set();
+let dyStartSec = 0;
+let biliIgnoredIds = new Set();
+let biliStartSec = 0;
 try {
   const regPath = path.resolve(path.dirname(cfg.outPath), "..", "video_registry.json");
   const reg = JSON.parse(await fs.readFile(regPath, "utf8"));
@@ -1350,14 +1350,26 @@ try {
             .map(it => prunePayload(it));
         }
 
-        // 3.5 对 7 天追踪窗内的活跃公开作品逐条进入 work-detail（仅总览 / 流量分析 / 观众分析，绝不进评论热词与评论管理）
-        const activeDy = dy.works_data_list.filter(it => {
-          const id = it.id || it.item_id_plain || it.item_id;
-          const ct = Number(it.create_time || 0);
-          const isPrivate = it.is_private === true || it.visibility?.is_private === true || /私密/.test(String(it.status_desc || ""));
-          return id && /^\d+$/.test(String(id)) && !isIgnoredDouyinItem(id, ct) && (ct === 0 || ct >= cutoffSec) && !isPrivate;
-        }).slice(0, 6);
-        dy.expected_details = activeDy.map(it => String(it.id || it.item_id_plain || it.item_id)).filter(Boolean);
+        // 3.5 对活跃公开作品逐条进入 work-detail（合并 works_data_list 与 works_manage，按时间倒序排除未来定时稿与私密稿，绝不进评论热词与评论管理）
+        const nowSec = Math.floor(Date.now() / 1000);
+        const dyCandMap = new Map();
+        for (const it of [...(dy.works_manage || []), ...(dy.works_data_list || [])]) {
+          const id = String(it.id || it.item_id_plain || it.item_id || "");
+          if (!id || !/^\d+$/.test(id)) continue;
+          const ctRaw = Number(it.create_time || 0);
+          const ct = ctRaw > 1e12 ? Math.floor(ctRaw / 1000) : ctRaw;
+          const isPrivate = it.is_private === true || it.visibility?.is_private === true || /私密|仅自己可见/.test(String(it.status_desc || it.item_status_desc || ""));
+          const isScheduled = (ct > nowSec + 300) || /定时/.test(String(it.item_status_desc || ""));
+          if (isIgnoredDouyinItem(id, ct) || isPrivate || isScheduled) continue;
+          if (!dyCandMap.has(id) || ct > Number(dyCandMap.get(id).create_time || 0)) {
+            dyCandMap.set(id, { id, create_time: ct });
+          }
+        }
+        const activeDy = [...dyCandMap.values()]
+          .filter(it => it.create_time === 0 || it.create_time >= cutoffSec)
+          .sort((a, b) => Number(b.create_time || 0) - Number(a.create_time || 0))
+          .slice(0, 8);
+        dy.expected_details = activeDy.map(it => String(it.id)).filter(Boolean);
 
         const reuseDyDet = canReuseDetail("douyin", "1005");
         const prevDyDetails = existingToday?.platforms?.douyin?.work_details || {};

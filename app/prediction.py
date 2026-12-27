@@ -57,6 +57,8 @@ FEATURE_NAMES: List[str] = [
     "visual_motion_norm",      # 真实视频前3秒与正片物理画面变化率归一化
     "speech_energy_norm",      # 真实音轨人声能量起伏归一化
     "has_cta_or_loop",         # 结尾关注钩子或极短循环复看性
+    "career_result_punch",     # 强结果/逆袭/具体时间线数字钩子（如0经验/1个月拿Offer/10天上线）
+    "tutorial_actionability",  # 手把手保姆级工具实操与可直接跟着落地的步骤完整度
 ]
 
 FEATURE_LABELS: Dict[str, str] = {
@@ -72,10 +74,12 @@ FEATURE_LABELS: Dict[str, str] = {
     "visual_motion_norm": "物理画面动态",
     "speech_energy_norm": "音轨人声起伏",
     "has_cta_or_loop": "收尾/循环性",
+    "career_result_punch": "结果逆袭钩子",
+    "tutorial_actionability": "保姆实操度",
 }
 
-PLATFORMS = ("xhs", "dy", "wx", "bili")
-PLATFORM_LABELS = {"xhs": "小红书", "dy": "抖音", "wx": "视频号", "bili": "B站"}
+PLATFORMS = ("xhs", "dy", "wx")
+PLATFORM_LABELS = {"xhs": "小红书", "dy": "抖音", "wx": "视频号"}
 
 # Target specifications per platform: (key, db_col, mode, clip_min, clip_max, label)
 # mode: 'log' uses log1p(y); 'lin' uses raw percentage.
@@ -152,7 +156,7 @@ ZERO_SHOT_PRIORS: Dict[str, Dict[str, Tuple[float, Dict[str, float], float]]] = 
 # ---------------- Candidate Hypothesis Space for Multi-Round LOO-CV Ratchet ----------------
 
 FEATURE_SUBSETS: Dict[str, List[str]] = {
-    "all_12": FEATURE_NAMES,
+    "all_12": FEATURE_NAMES[:12],
     "core_8": [
         "topic_specificity", "hook_strength_3s", "talking_head_dynamic",
         "save_value_density", "share_trigger_score", "cover_thumb_stop",
@@ -171,10 +175,20 @@ FEATURE_SUBSETS: Dict[str, List[str]] = {
         "hook_strength_3s", "talking_head_dynamic", "save_value_density",
         "share_trigger_score", "cover_thumb_stop", "tech_crowd_purity",
     ],
+    "content_13_nn": [f for f in FEATURE_NAMES if f != "pace_sweet_spot"],
+    "content_11_clean": [
+        "topic_specificity", "hook_strength_3s", "talking_head_dynamic",
+        "save_value_density", "share_trigger_score", "cover_thumb_stop",
+        "title_hook_clarity", "tech_crowd_purity", "has_cta_or_loop",
+        "career_result_punch", "tutorial_actionability",
+    ],
 }
 
 # Candidate platform-aware priors learned strictly from domain logic or public engagement ratios (no episode IDs!)
-PRIOR_PROFILES: List[str] = ["v0_general", "v0_balanced_low_var", "v0_hook_heavy", "v0_public_pretrained"]
+PRIOR_PROFILES: List[str] = [
+    "v0_general", "v0_balanced_low_var", "v0_hook_heavy", "v0_public_pretrained",
+    "v1_nn_ridge", "v1_nn_huber", "v1_nn_adaptive", "v1_nn_adaptive_2stage",
+]
 
 
 # ---------------- Paths & IO ----------------
@@ -279,15 +293,24 @@ def _read_episode_text_bundle(ep_dir: Path) -> Dict[str, Any]:
     script_text = ""
     plan_text = ""
     # Folder fallback title
-    fm = re.match(r"^视频\d+-\d+\.\d+-(.+)$", ep_dir.name)
+    fm = re.match(r"^视频\d+-(?:\d+\.\d+-)?(.+)$", ep_dir.name)
     if fm:
         title = fm.group(1).strip()
 
+    doc_duration_sec = 0.0
     for name in ("发布文案.md", "文案与标题.md", "口播稿.md", "策划方案.md", "立项记录.md"):
         p = ep_dir / name
         if not p.is_file():
             continue
         txt = p.read_text(encoding="utf-8", errors="ignore")
+        if doc_duration_sec <= 0:
+            dm_sec = re.search(r"(?:成片时长|视频时长|时长|duration_sec)[^0-9\n]{0,16}(?:(\d{1,2}):(\d{2})(?:\.(\d+))?|(\d+(?:\.\d+)?)\s*(?:s|秒))", txt, re.I)
+            if dm_sec:
+                if dm_sec.group(1) is not None and dm_sec.group(2) is not None:
+                    frac = float(f"0.{dm_sec.group(3)}") if dm_sec.group(3) else 0.0
+                    doc_duration_sec = round(int(dm_sec.group(1)) * 60 + int(dm_sec.group(2)) + frac, 2)
+                elif dm_sec.group(4) is not None:
+                    doc_duration_sec = round(float(dm_sec.group(4)), 2)
         if name == "策划方案.md":
             plan_text = txt
         elif name == "口播稿.md":
@@ -331,6 +354,7 @@ def _read_episode_text_bundle(ep_dir: Path) -> Dict[str, Any]:
         "script_text": script_clean[:3000],
         "plan_excerpt": plan_text[:2000],
         "has_body": bool(body),
+        "doc_duration_sec": doc_duration_sec,
     }
 
 
@@ -508,6 +532,11 @@ def heuristic_semantic_features(title: str, body: str, hashtags: List[str], scri
     talking = 0.85 if (sp_e >= 0.45 and vis_m >= 0.25) else (0.55 if sp_e >= 0.4 else 0.15)
     cov_stop = min(1.0, max(0.15, 0.30 + phys.get("cover_contrast", 0.2) * 1.4 + phys.get("cover_yellow_ratio", 0.0) * 3.0 + (0.12 if phys.get("cover_edge_density", 0.1) > 0.09 else 0.0)))
 
+    result_kw = ["offer", "转行", "1个月", "一个月", "10天", "5个月", "0经验", "零经验", "零基础", "文科生", "三本", "裸辞", "涨薪", "上岸", "跨行"]
+    tut_kw = ["保姆", "教程", "从0到1", "部署", "上线", "搭建", "设置", "配置", "手把手", "实操", "安装", "步骤"]
+    res_hits = sum(1 for k in result_kw if k in f"{title} {script_text[:600]}".lower())
+    tut_hits = sum(1 for k in tut_kw if k in f"{title} {tags_s} {script_text[:600]}".lower())
+
     return {
         "topic_specificity": round(min(1.0, max(0.10, 0.25 + tool_hits * 0.12 - gen_hits * 0.18)), 3),
         "hook_strength_3s": round(min(1.0, max(0.15, 0.25 + cur_hits * 0.12 + vis_m * 0.28 + talking * 0.18)), 3),
@@ -521,6 +550,8 @@ def heuristic_semantic_features(title: str, body: str, hashtags: List[str], scri
         "visual_motion_norm": round(vis_m, 3),
         "speech_energy_norm": round(sp_e, 3),
         "has_cta_or_loop": round(max(cta_hit * 0.8, 0.85 if 10 <= dur <= 18 and talking >= 0.6 else 0.2), 3),
+        "career_result_punch": round(min(1.0, max(0.12, 0.16 + res_hits * 0.18)), 3),
+        "tutorial_actionability": round(min(1.0, max(0.12, 0.15 + tut_hits * 0.18)), 3),
     }
 
 
@@ -541,11 +572,14 @@ def score_semantic_with_llm(title: str, body: str, hashtags: List[str], script_t
             "title_hook_clarity": {"type": "number"},
             "tech_crowd_purity": {"type": "number"},
             "has_cta_or_loop": {"type": "number"},
+            "career_result_punch": {"type": "number"},
+            "tutorial_actionability": {"type": "number"},
         },
         "required": [
             "topic_specificity", "hook_strength_3s", "talking_head_dynamic",
             "save_value_density", "share_trigger_score", "cover_thumb_stop",
             "title_hook_clarity", "tech_crowd_purity", "has_cta_or_loop",
+            "career_result_punch", "tutorial_actionability",
         ],
     }
     payload = {
@@ -576,7 +610,9 @@ def score_semantic_with_llm(title: str, body: str, hashtags: List[str], script_t
         "- cover_thumb_stop: 结合对比度/明黄主标/信息密度与标题判断双列信息流抓停度\n"
         "- title_hook_clarity: 标题是否兼顾好奇心、明确收益与具体词清晰度\n"
         "- tech_crowd_purity: 受众是否偏向高纯科技数码/AI工具用户而非泛办公\n"
-        "- has_cta_or_loop: 结尾关注引导或极短高密度循环复看性\n\n"
+        "- has_cta_or_loop: 结尾关注引导或极短高密度循环复看性\n"
+        "- career_result_punch: 强结果/逆袭/具体时间线数字钩子强度（如0经验/文科/1个月拿Offer/10天上线/5个月路径）\n"
+        "- tutorial_actionability: 手把手保姆级工具实操与可直接跟着落地的步骤完整度\n\n"
         "<video_content>\n" + json.dumps(payload, ensure_ascii=False) + "\n</video_content>"
     )
     try:
@@ -595,6 +631,14 @@ def extract_episode_features(data_root: Path, video_id: str, use_llm: bool = Fal
     cover_p, video_p = _pick_cover_and_video(ep_dir)
     txt = _read_episode_text_bundle(ep_dir)
     phys = extract_physical_features(video_p, cover_p)
+    if phys.get("duration_sec", 0.0) <= 0.0:
+        doc_dur = float(txt.get("doc_duration_sec") or 0.0)
+        if doc_dur > 0.0:
+            phys["duration_sec"] = round(doc_dur, 2)
+        elif txt.get("script_text"):
+            cjk_chars = len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", txt["script_text"]))
+            if cjk_chars >= 40:
+                phys["duration_sec"] = round(cjk_chars / 4.2, 1)
 
     # Shared zero-leakage physical normalization (matches heuristic_semantic_features & public_pretrain)
     vis_motion_norm, speech_energy_norm = normalize_physical_features(phys)
@@ -649,6 +693,12 @@ def load_actuals_by_video(data_root: Path, target_hours: float = 72.0) -> Dict[s
         rows = conn.execute("SELECT * FROM video_daily_metrics ORDER BY video_id, platform, age_hours ASC").fetchall()
     except sqlite3.OperationalError:
         rows = []
+    try:
+        frozen_rows = conn.execute(
+            "SELECT video_id, publish_date, frozen_at, final_json FROM videos WHERE is_frozen = 1 AND final_json IS NOT NULL"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        frozen_rows = []
     finally:
         conn.close()
     grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
@@ -746,6 +796,87 @@ def load_actuals_by_video(data_root: Path, target_hours: float = 72.0) -> Dict[s
             "is_full_72h": float(p72.get("age_hours") or 0.0) >= 60.0,
             **({"excluded_reason": excl_reason} if excl_reason else {}),
         }
+
+    # Merge terminal 30d frozen snapshots from `videos.final_json` when absent from `video_daily_metrics`
+    for fr in frozen_rows:
+        vid = str(fr["video_id"] or "").strip()
+        if not vid:
+            continue
+        try:
+            fdoc = json.loads(fr["final_json"])
+        except Exception:
+            continue
+        if not isinstance(fdoc, dict):
+            continue
+        f_age = float(fdoc.get("age_hours") or 720.0)
+        f_date = str(fr["frozen_at"] or fr["publish_date"] or "")[:10]
+        for plat in PLATFORMS:
+            if plat in out.get(vid, {}):
+                continue
+            pdata = fdoc.get(plat)
+            if not isinstance(pdata, dict):
+                continue
+            if plat == "xhs":
+                packed = {
+                    "date": f_date,
+                    "age_hours": f_age,
+                    "views": pdata.get("views"),
+                    "likes": pdata.get("likes"),
+                    "favs": pdata.get("favs"),
+                    "comments": pdata.get("comments"),
+                    "shares": pdata.get("shares"),
+                    "fans": pdata.get("rise_fans"),
+                    "ctr_pct": pdata.get("ctr_pct"),
+                    "exit2s_pct": pdata.get("exit2s_pct"),
+                    "finish5s_pct": pdata.get("finish5s_pct"),
+                    "inter_pct": pdata.get("interaction_rate_pct"),
+                    "imp": pdata.get("imp"),
+                    "purity_grade": ((pdata.get("portrait") or {}).get("grade")) or "",
+                }
+            elif plat == "dy":
+                packed = {
+                    "date": f_date,
+                    "age_hours": f_age,
+                    "plays": pdata.get("plays"),
+                    "likes": pdata.get("likes"),
+                    "favs": pdata.get("favs"),
+                    "comments": pdata.get("comments"),
+                    "shares": pdata.get("shares"),
+                    "fans": pdata.get("net_fans"),
+                    "exit2s_pct": pdata.get("exit2s_pct"),
+                    "finish5s_pct": pdata.get("finish5s_pct"),
+                    "comp_pct": pdata.get("completion_rate_pct"),
+                }
+            elif plat == "wx":
+                packed = {
+                    "date": f_date,
+                    "age_hours": f_age,
+                    "plays": pdata.get("plays"),
+                    "likes": pdata.get("thumb_like"),
+                    "comments": pdata.get("comments"),
+                    "shares": pdata.get("forwards"),
+                    "fans": pdata.get("follows"),
+                    "spread_pct": pdata.get("social_spread_rate_pct"),
+                    "comp_pct": pdata.get("completion_rate_pct"),
+                }
+            else:
+                packed = {
+                    "date": f_date,
+                    "age_hours": f_age,
+                    "plays": pdata.get("plays"),
+                    "likes": pdata.get("likes"),
+                    "favs": pdata.get("favs"),
+                    "exit3s_pct": pdata.get("exit3s_pct"),
+                    "comp_pct": pdata.get("completion_rate_pct"),
+                }
+            excl_reason = anomaly_map.get((vid, plat), "")
+            out.setdefault(vid, {})[plat] = {
+                "h72": packed,
+                "latest": packed,
+                "mature_72h": (False if excl_reason else f_age >= 44.0),
+                "is_full_72h": f_age >= 60.0,
+                **({"excluded_reason": excl_reason} if excl_reason else {}),
+            }
     return out
 
 
@@ -762,7 +893,7 @@ def _inv_transform_y(tval: float, mode: str, cmin: float, cmax: float) -> float:
 
 
 def _make_prior(profile: str = "v0_general", public_priors: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Tuple[float, Dict[str, float], float]]]:
-    if profile == "v0_general":
+    if profile == "v0_general" or str(profile or "").startswith("v1_nn"):
         return ZERO_SHOT_PRIORS
     if profile == "v0_public_pretrained" and public_priors:
         # Transfer follower-agnostic public ratio slopes (save/like, share/like) from ALL 111 public XHS notes
@@ -929,6 +1060,137 @@ def predict_target(tm: Dict[str, Any], features: Dict[str, float], cmin: float, 
     }
 
 
+def _fit_nn_target_model(
+    samples: List[Tuple[Dict[str, float], float]],
+    feat_names: List[str],
+    prior_b0: float,
+    prior_sigma: float,
+    lam: float = 3.0,
+    mode: str = "log",
+    non_negative: bool = True,
+    huber_delta: Optional[float] = None,
+    raw_y: bool = False,
+    stage: str = "direct",
+    primary_key: str = "",
+) -> Dict[str, Any]:
+    """Standardized Non-Negative (optional Huber IRLS) Ridge Regression (zero-centered slopes).
+
+    Eliminates foreign-account prior bias and prevents small-sample collinearity sign-flipping
+    on positive content-quality features. Strictly fit inside each CV fold.
+    """
+    p = len(feat_names)
+    n = len(samples)
+    if n == 0:
+        return {
+            "b0": round(float(prior_b0), 5),
+            "weights": {f: 0.0 for f in feat_names},
+            "prior_b0": round(float(prior_b0), 5),
+            "prior_weights": {f: 0.0 for f in feat_names},
+            "sigma": round(float(prior_sigma), 4),
+            "n_samples": 0,
+            "lam": float(lam),
+            "mode": mode,
+            "stage": stage,
+            **({"primary_key": primary_key} if primary_key else {}),
+        }
+
+    X_raw = np.array([[float(s[0].get(f, 0.5)) for f in feat_names] for s in samples], dtype=np.float64)
+    y = np.array([float(s[1]) if raw_y else _transform_y(s[1], mode) for s in samples], dtype=np.float64)
+    if not (np.all(np.isfinite(X_raw)) and np.all(np.isfinite(y))):
+        raise ValueError("训练样本含 NaN/Inf，已中止拟合")
+    y = np.clip(y, -1e6, 1e6)
+
+    if n < 2:
+        b0_val = float(y[0]) if n == 1 else float(prior_b0)
+        return {
+            "b0": round(b0_val, 5),
+            "weights": {f: 0.0 for f in feat_names},
+            "prior_b0": round(float(prior_b0), 5),
+            "prior_weights": {f: 0.0 for f in feat_names},
+            "sigma": round(float(prior_sigma), 4),
+            "n_samples": n,
+            "lam": float(lam),
+            "mode": mode,
+            "stage": stage,
+            **({"primary_key": primary_key} if primary_key else {}),
+        }
+
+    mu = X_raw.mean(axis=0)
+    sd = X_raw.std(axis=0)
+    sd = np.where(sd < 1e-4, 1.0, sd)
+    Xs = np.clip((X_raw - mu) / sd, -10.0, 10.0)
+
+    sw = np.ones(n, dtype=np.float64)
+    b0 = float(np.median(y))
+    w = np.zeros(p, dtype=np.float64)
+    n_outer = 6 if (huber_delta and huber_delta > 0) else 1
+    n_cd = 25
+    lam_eff = max(float(lam), 1e-4)
+
+    for _ in range(n_outer):
+        sw_sum = max(1e-9, float(np.sum(sw)))
+        # Center X and y under sample weights so intercept b0 is eliminated analytically during CD
+        x_bar = (sw @ Xs) / sw_sum
+        y_bar = float(np.dot(sw, y)) / sw_sum
+        Xc = Xs - x_bar
+        yc = y - y_bar
+        Xcw = Xc * sw[:, None]
+        G = Xcw.T @ Xc
+        c_vec = Xcw.T @ yc
+        diag_G = np.diag(G) + lam_eff
+
+        if not non_negative:
+            A = G + np.diag(np.full(p, lam_eff))
+            try:
+                w = np.linalg.solve(A, c_vec)
+            except np.linalg.LinAlgError:
+                w, *_ = np.linalg.lstsq(A, c_vec, rcond=None)
+        else:
+            for _ in range(n_cd):
+                max_chg = 0.0
+                for j in range(p):
+                    old_wj = w[j]
+                    num = float(c_vec[j] - (np.dot(G[j], w) - G[j, j] * old_wj))
+                    wj = num / float(diag_G[j]) if diag_G[j] > 1e-9 else 0.0
+                    if wj < 0.0:
+                        wj = 0.0
+                    chg = abs(wj - old_wj)
+                    if chg > max_chg:
+                        max_chg = chg
+                    w[j] = wj
+                if max_chg < 1e-5:
+                    break
+        b0 = float(y_bar - np.dot(x_bar, w))
+        if huber_delta and huber_delta > 0:
+            resid_abs = np.abs(y - (b0 + Xs @ w))
+            sw = np.where(resid_abs <= huber_delta, 1.0, huber_delta / np.maximum(resid_abs, 1e-6))
+
+    w_orig = w / sd
+    b0_orig = float(b0 + np.sum(w_orig * (0.5 - mu)))
+    resid = y - (b0 + Xs @ w)
+    if n >= 3:
+        emp_sig = float(np.sqrt(np.sum(sw * (resid ** 2)) / max(1.0, float(np.sum(sw)) - 1.5)))
+        alpha = min(0.85, n / (n + 5.0))
+        min_sig = 0.18 if (mode == "log" or raw_y) else 0.8
+        sig = (1.0 - alpha) * float(prior_sigma) + alpha * max(min_sig, emp_sig)
+    else:
+        emp_sig = float(np.std(resid))
+        sig = 0.72 * float(prior_sigma) + 0.28 * max(0.25 if (mode == "log" or raw_y) else 1.0, emp_sig)
+
+    return {
+        "b0": round(b0_orig, 5),
+        "weights": {f: round(float(w_orig[i]), 5) for i, f in enumerate(feat_names)},
+        "prior_b0": round(float(prior_b0), 5),
+        "prior_weights": {f: 0.0 for f in feat_names},
+        "sigma": round(float(sig), 4),
+        "n_samples": n,
+        "lam": float(lam_eff),
+        "mode": mode,
+        "stage": stage,
+        **({"primary_key": primary_key} if primary_key else {}),
+    }
+
+
 def fit_full_model(
     train_items: List[Tuple[str, Dict[str, float], Dict[str, Dict[str, Any]]]],
     feat_names: List[str],
@@ -938,12 +1200,16 @@ def fit_full_model(
     public_priors: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     priors = _make_prior(prior_profile, public_priors=public_priors)
+    is_nn = str(prior_profile or "").startswith("v1_nn")
+    use_two_stage = prior_profile == "v1_nn_adaptive_2stage"
     models: Dict[str, Dict[str, Any]] = {}
     for plat in PLATFORMS:
         models[plat] = {}
+        prim_key = "views" if plat == "xhs" else "plays"
         for tkey, db_col, mode, cmin, cmax, lbl in TARGET_SPECS[plat]:
             b0, wmap, sig = priors[plat][tkey]
             # Extract mature training pairs for this platform & target
+            is_ratio_target = bool(use_two_stage and mode == "log" and tkey in ("likes", "favs", "fans"))
             pairs: List[Tuple[Dict[str, float], float]] = []
             for vid, feats, acts in train_items:
                 pinfo = acts.get(plat)
@@ -952,8 +1218,45 @@ def fit_full_model(
                 val = (pinfo.get("h72") or {}).get(tkey)
                 if val is None:
                     continue
-                pairs.append((feats, float(val)))
-            models[plat][tkey] = fit_target_model(pairs, feat_names, b0, wmap, sig, lam=lam, mode=mode)
+                if is_ratio_target:
+                    pv = (pinfo.get("h72") or {}).get(prim_key)
+                    if pv is None:
+                        continue
+                    ratio_y = math.log1p(max(0.0, float(val))) - math.log1p(max(0.0, float(pv)))
+                    pairs.append((feats, ratio_y))
+                else:
+                    pairs.append((feats, float(val)))
+
+            if is_nn:
+                # Platform-adaptive regularization & robust loss for v1_nn_* profiles
+                plat_lam = float(lam)
+                h_delta: Optional[float] = None
+                if prior_profile == "v1_nn_huber":
+                    h_delta = 0.9 if (mode == "log" or is_ratio_target) else 8.0
+                elif prior_profile in ("v1_nn_adaptive", "v1_nn_adaptive_2stage"):
+                    if plat == "xhs":
+                        plat_lam = float(lam)
+                        h_delta = 0.9 if (mode == "log" or is_ratio_target) else 8.0
+                    elif plat == "dy":
+                        plat_lam = max(float(lam) * 8.0, 25.0)
+                        h_delta = None
+                    else:
+                        plat_lam = max(float(lam) * 8.0, 25.0)
+                        h_delta = None
+                if is_ratio_target:
+                    plat_lam = plat_lam * 2.0
+                non_neg = (not is_ratio_target) and (tkey not in ("exit2s_pct", "exit3s_pct"))
+                prior_b0_eff = -2.8 if is_ratio_target else b0
+                prior_sig_eff = 0.55 if is_ratio_target else sig
+                models[plat][tkey] = _fit_nn_target_model(
+                    pairs, feat_names, prior_b0_eff, prior_sig_eff,
+                    lam=plat_lam, mode=mode, non_negative=non_neg,
+                    huber_delta=h_delta, raw_y=is_ratio_target,
+                    stage="ratio_of_primary" if is_ratio_target else "direct",
+                    primary_key=prim_key if is_ratio_target else "",
+                )
+            else:
+                models[plat][tkey] = fit_target_model(pairs, feat_names, b0, wmap, sig, lam=lam, mode=mode)
     return {
         "version": version,
         "updated_at": now_iso(),
@@ -972,6 +1275,39 @@ def predict_all_platforms(model: Dict[str, Any], features: Dict[str, float]) -> 
         preds[plat] = {}
         for tkey, db_col, mode, cmin, cmax, lbl in TARGET_SPECS[plat]:
             tm = model["platforms"][plat][tkey]
+            if tm.get("stage") == "ratio_of_primary":
+                prim_k = tm.get("primary_key") or ("views" if plat == "xhs" else "plays")
+                prim_pr = preds[plat].get(prim_k)
+                if prim_pr is not None:
+                    b0 = float(tm["b0"])
+                    weights = tm["weights"]
+                    sig_r = float(tm["sigma"])
+                    n = int(tm.get("n_samples") or 0)
+                    z80 = 0.842 * (1.0 + 0.35 / math.sqrt(max(1.0, n + 1.0)))
+                    mu_r = b0
+                    contribs: List[Tuple[str, float]] = []
+                    for f, w in weights.items():
+                        c = float(w) * (float(features.get(f, 0.5)) - 0.5)
+                        mu_r += c
+                        contribs.append((f, c))
+                    mu = float(prim_pr["mu_t"]) + mu_r
+                    sig = math.hypot(float(prim_pr["sigma_t"]) * 0.7, sig_r)
+                    p50 = int(round(_inv_transform_y(mu, "log", cmin, cmax)))
+                    p20 = int(round(_inv_transform_y(mu - z80 * sig, "log", cmin, cmax)))
+                    p80 = int(round(_inv_transform_y(mu + z80 * sig, "log", cmin, cmax)))
+                    contribs.sort(key=lambda t: abs(t[1]), reverse=True)
+                    preds[plat][tkey] = {
+                        "p20": p20,
+                        "p50": p50,
+                        "p80": p80,
+                        "mu_t": round(mu, 4),
+                        "sigma_t": round(sig, 4),
+                        "top_factors": [
+                            {"feature": f, "label": FEATURE_LABELS.get(f, f), "impact": round(float(c), 3)}
+                            for f, c in contribs[:4] if abs(c) >= 0.03
+                        ],
+                    }
+                    continue
             preds[plat][tkey] = predict_target(tm, features, cmin, cmax)
     return preds
 
@@ -1346,8 +1682,15 @@ def run_full_training_experiment(data_root: Path, bump_version: bool = False, re
         ("R4", "visual_core_7", 3.0, "v0_general", "视觉+钩子7特征(λ=3.0)"),
         ("R5", "minimal_5", 2.5, "v0_balanced_low_var", "极简5特征+低方差先验"),
         ("R6", "growth_6", 3.0, "v0_hook_heavy", "高纯增长6特征+强钩子先验"),
+        ("R7", "content_13_nn", 3.0, "v1_nn_ridge", "非负标准化13特征(λ=3.0)"),
+        ("R8", "content_11_clean", 3.0, "v1_nn_ridge", "非负去冗余11特征(λ=3.0)"),
+        ("R9", "content_11_clean", 3.0, "v1_nn_huber", "非负Huber抗离群11特征(λ=3.0)"),
+        ("R10", "content_13_nn", 2.5, "v1_nn_adaptive", "平台自适应非负13特征(λ=2.5)"),
+        ("R11", "content_11_clean", 3.0, "v1_nn_adaptive", "平台自适应非负11特征(λ=3.0)"),
+        ("R12", "content_13_nn", 2.5, "v1_nn_adaptive_2stage", "平台自适应+两阶段转化13特征(λ=2.5)"),
+        ("R13", "content_11_clean", 3.0, "v1_nn_adaptive_2stage", "平台自适应+两阶段转化11特征(λ=3.0)"),
     ]
-    # Also test higher regularization sweep around best subset
+    # Also test regularization sweep around best subset
     rounds: List[Dict[str, Any]] = []
     best_cfg: Optional[Tuple[str, List[str], float, str, float]] = None
     best_eval: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
@@ -1387,15 +1730,13 @@ def run_full_training_experiment(data_root: Path, bump_version: bool = False, re
 
     assert best_cfg is not None
     b_sname, b_fnames, b_lam, b_prof, _ = best_cfg
-    for idx, lam_try in enumerate((1.8, 3.5, 6.0), start=7):
+    for idx, lam_try in enumerate((1.8, 4.0, 6.0), start=14):
         _eval_and_record(f"R{idx}", b_sname, b_fnames, lam_try, b_prof, f"{b_sname}正则细扫(λ={lam_try})", use_pub=False)
 
     b_sname, b_fnames, b_lam, b_prof, _ = best_cfg
-    alt_prof = "v0_balanced_low_var" if b_prof != "v0_balanced_low_var" else "v0_general"
-    extra_trials = [("R10", b_sname, b_fnames, b_lam, alt_prof, f"{b_sname}先验对照({alt_prof})", False)]
+    extra_trials = []
     if pub_priors:
-        extra_trials.append(("R11", b_sname, b_fnames, b_lam, "v0_public_pretrained", "公域互动比预训练先验", True))
-        extra_trials.append(("R12", "all_12", FEATURE_SUBSETS["all_12"], 2.5, "v0_public_pretrained", "公域预训练(12特征·λ=2.5)", True))
+        extra_trials.append(("R17", "all_12", FEATURE_SUBSETS["all_12"], 2.5, "v0_public_pretrained", "公域预训练(12特征·λ=2.5)", True))
     for rid, tsname, tfnames, tlam, tprof, tdesc, use_p in extra_trials:
         _eval_and_record(rid, tsname, tfnames, tlam, tprof, tdesc, use_pub=use_p)
 
@@ -1844,10 +2185,11 @@ def get_ui_payload(data_root: Path, compact: bool = True) -> Dict[str, Any]:
                 entry["comparison"] = compare_prediction_to_actual(entry["predictions"], actuals_all[vid])
     weight_rows = []
     if model.get("platforms"):
-        xhs_v = model["platforms"]["xhs"]["views"]["weights"]
-        xhs_ctr = model["platforms"]["xhs"]["ctr_pct"]["weights"]
-        wx_p = model["platforms"]["wx"]["plays"]["weights"]
-        dy_p = model["platforms"]["dy"]["plays"]["weights"]
+        plats = model.get("platforms") or {}
+        xhs_v = ((plats.get("xhs") or {}).get("views") or {}).get("weights") or {}
+        xhs_ctr = ((plats.get("xhs") or {}).get("ctr_pct") or {}).get("weights") or {}
+        wx_p = ((plats.get("wx") or {}).get("plays") or {}).get("weights") or {}
+        dy_p = ((plats.get("dy") or {}).get("plays") or {}).get("weights") or {}
         for f in model.get("features") or []:
             weight_rows.append({
                 "feature": f,

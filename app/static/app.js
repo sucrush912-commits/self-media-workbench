@@ -148,7 +148,8 @@ const TABS = [
   { id: 'overview',   label: '大屏' },
   { id: 'benchmarks', label: '对标库' },
   { id: 'topics',     label: '选题策划' },
-  { id: 'studio',     label: '作品审批' },
+  { id: 'studio',     label: '视频审批' },
+  { id: 'articles',   label: '文字审批' },
   { id: 'lab',        label: '作品数据' },
   { id: 'sponsor',    label: '商单引擎', feature: 'sponsor' }
 ];
@@ -574,8 +575,23 @@ let hookRate = 1;
 let lastTopicVideoId = 'bmVideo';
 const expandedAnalysisIds = new Set();
 let activeDiagVid = savedUI.activeDiagVid || '';
-let labPlat = ['xhs', 'dy', 'wx', 'bili'].includes(savedUI.labPlat) ? savedUI.labPlat : 'xhs';
+let labPlat = ['xhs', 'dy', 'wx'].includes(savedUI.labPlat) ? savedUI.labPlat : 'xhs';
 let labBase = ['all', 'tpl', 'active'].includes(savedUI.labBase) ? savedUI.labBase : 'all';
+let labRange = ['all', '30d', '7d'].includes(savedUI.labRange) ? savedUI.labRange : 'all';
+let labBoardPlat = ['all', 'dy', 'xhs', 'wx', 'gzh', 'x'].includes(savedUI.labBoardPlat) ? savedUI.labBoardPlat : 'all';
+let labCat = typeof savedUI.labCat === 'string' ? savedUI.labCat : 'all';
+let labSort = ['date', 'views', 'fans', 'interact'].includes(savedUI.labSort) ? savedUI.labSort : 'date';
+let studioSub = savedUI.studioSub === 'article' ? 'article' : 'video';
+let articlesData = null;
+let articlesLoading = false;
+let articleStageView = 'draft'; // 'draft' (02_待发) | 'scheduled' (03_已定时)
+let articleChannelFilter = 'all'; // 'all' | 'gzh' | 'xhs_dy' | 'x'
+let activeArticleKey = '';
+let activeArticleDoc = null;
+let articleMidTab = 'edit'; // 'edit' | 'cover'
+let articleShowXSync = false;
+let articleNavOpen = true;
+let articleBusy = false;
 let lastLatestPubId = savedUI.lastLatestPubId || '';
 let briefDraft = '';
 let briefResult = null;
@@ -606,7 +622,7 @@ function saveUIState() {
       studyScope, studyQuery, studySort, studyView, studyPageSize, studyPage,
       creatorScope, creatorQuery, creatorSort, creatorView, creatorPageSize, creatorPage,
       topicSub, topicPoolMode, activeCocreateId, topicLibView, usedLibView, topicLibScope, usedOriginFilter, topicLibSort, kwSort, topicLibQuery, sortVer: 3, kwSortVer: 2,
-      activeDiagVid, labPlat, labBase, lastLatestPubId, posterTheme, reportVid
+      activeDiagVid, labPlat, labBase, labRange, labBoardPlat, labCat, labSort, studioSub, lastLatestPubId, posterTheme, reportVid
     }));
   } catch {}
 }
@@ -647,6 +663,10 @@ async function post(url, body) {
   serverOnline = true;
   const d = await r.json();
   if (!r.ok) {
+    if (r.status === 403 && d.error === '请在工作台页面操作') {
+      toast('服务刚重启，正在自动刷新页面令牌…', 2500);
+      setTimeout(() => window.location.reload(), 600);
+    }
     const err = new Error(d.error || '请求失败');
     if (d.can_force) err.canForce = true;
     throw err;
@@ -838,11 +858,10 @@ async function probeServerHealth({ reloadOnRecover = false, notify = false } = {
     }
     const rev = String(d?.data_revision || '');
     const studioPlaying = Boolean($('studioVideo') && !$('studioVideo').paused && !$('studioVideo').ended);
-    const uiBusy = Boolean($('modal')?.open || $('confirmDlg')?.open || $('videoDlg')?.open || isComposingSearch || isAnyInputFocused() || studioPlaying);
+    const uiBusy = Boolean(tab === 'articles' || $('modal')?.open || $('confirmDlg')?.open || $('videoDlg')?.open || isComposingSearch || isAnyInputFocused() || studioPlaying);
     if (reloadOnRecover && rev && lastDataRevision && rev !== lastDataRevision && !uiBusy) {
       await loadState();
-      lastDataRevision = rev;
-      toast('工作台数据已自动同步');
+      if (!lastDataRevision) lastDataRevision = rev;
       return true;
     }
     if (rev && !lastDataRevision) lastDataRevision = rev;
@@ -1011,14 +1030,14 @@ const PLAT_META = {
   xhs: { name: '小红书', icon: '/icons/xhs.png', color: '#ff2442', sub: '已开通运营' },
   dy:  { name: '抖音',   icon: '/icons/dy.png',  color: '#18181b', sub: '已开通运营' },
   wx:  { name: '视频号', icon: '/icons/wx.svg',  color: '#f28c28', sub: '已开通运营' },
-  bili:{ name: 'B站',    icon: '/icons/bili.png',color: '#00a1d6', sub: '已开通运营' },
-  x:   { name: 'X',      icon: '/icons/x.svg',   color: '#0f1419', sub: '暂未开通' },
+  gzh: { name: '公众号', icon: '/icons/gzh.svg', color: '#07c160', sub: '已开通运营' },
+  x:   { name: 'Twitter',icon: '/icons/x.svg',   color: '#0f1419', sub: '已开通运营' },
   yt:  { name: 'YouTube',icon: '/icons/yt.svg',  color: '#ff0033', sub: '暂未开通' }
 };
 
-const OV_PLAT_KEYS = ['xhs', 'dy', 'wx', 'bili', 'x', 'yt'];
-const OV_PLATS_STORAGE_KEY = 'qc_ov_plats_v1';
-const DEFAULT_OV_PLATS = { xhs: true, dy: true, wx: true, bili: true, x: false, yt: false };
+const OV_PLAT_KEYS = ['xhs', 'dy', 'wx', 'gzh', 'x'];
+const OV_PLATS_STORAGE_KEY = 'qc_ov_plats_v2';
+const DEFAULT_OV_PLATS = { xhs: true, dy: true, wx: true, gzh: true, x: true };
 
 function loadOvPlatforms() {
   try {
@@ -1042,7 +1061,7 @@ function saveOvPlatforms(next) {
 }
 
 function isOvPlatOn(key) {
-  if ((key === 'x' || key === 'yt') && !wbSetup.features?.extra_platforms) return false;
+  if (key === 'yt' && !wbSetup.features?.extra_platforms) return false;
   return Boolean(ovPlats[key]);
 }
 
@@ -1261,7 +1280,7 @@ function sparklineSVG(values, color, idKey, labels) {
   </svg>`;
 }
 
-function episodeBarsSVG(values, labels, curIdx, color, pubFlags = []) {
+function episodeBarsSVG(values, labels, curIdx, color, pubFlags = [], unit = '播') {
   const W = 240, H = 48, padX = 4, padT = 4, padB = 3;
   const n = Math.max(1, values.length);
   const maxV = Math.max(1, ...values.map(v => v || 0));
@@ -1279,7 +1298,7 @@ function episodeBarsSVG(values, labels, curIdx, color, pubFlags = []) {
       return `<rect x="${x}" y="${H - padB - 2}" width="${bw.toFixed(1)}" height="2" rx="1" fill="${missFill}" opacity="${missOp}"><title>${h(missTip)}</title></rect>`;
     }
     const bh = Math.max(2.5, (v / maxV) * (H - padT - padB));
-    return `<rect x="${x}" y="${(H - padB - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="2.2" fill="${color}" opacity="${isCur ? 1 : 0.3}"><title>${h(`${lbl}: ${fmtNum(v)} 播${isCur ? '（当前所选）' : ''}`)}</title></rect>`;
+    return `<rect x="${x}" y="${(H - padB - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="2.2" fill="${color}" opacity="${isCur ? 1 : 0.3}"><title>${h(`${lbl}: ${fmtNum(v)} ${unit}${isCur ? '（最新/当前）' : ''}`)}</title></rect>`;
   }).join('');
   return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${bars}</svg>`;
 }
@@ -1310,7 +1329,7 @@ function addUTCDays(str, days) {
 }
 
 /* 每日净增粉丝（近 30 天各平台堆叠；无数据日期空白；虚线＝发片日；当日未出日净增表时展示截至本次采集的实测增量） */
-const NET_ORDER = [['xhs', '小红书', '#ff2442', '#ff8a9b'], ['dy', '抖音', '#18181b', '#5b5b66'], ['wx', '视频号', '#f28c28', '#fbc27a'], ['bili', 'B站', '#00a1d6', '#7dd3f5']];
+const NET_ORDER = [['xhs', '小红书', '#ff2442', '#ff8a9b'], ['dy', '抖音', '#18181b', '#5b5b66'], ['wx', '视频号', '#f28c28', '#fbc27a'], ['gzh', '公众号', '#07c160', '#86efac']];
 const FANS_NET_START = '2026-12-12';
 function netFansSVG(rows, videos, todayStr, todayLive) {
   const raw = (rows || []).filter(r => r && r.date && r.date >= FANS_NET_START);
@@ -1429,9 +1448,7 @@ function buildOverviewDynamics(dash, pipe) {
 }
 
 function getOverviewHeroPool() {
-  const videos = state?.dashboard?.videos || [];
-  const within7 = videos.filter(v => v.age_hours == null || v.age_hours <= 168);
-  return (within7.length ? within7 : videos).slice(0, 7);
+  return state?.dashboard?.videos || [];
 }
 
 /* ================= VIEW 1: VIEWPORT-FIT SINGLE-SCREEN OVERVIEW ================= */
@@ -1512,10 +1529,7 @@ function renderOverview() {
   const shareSegs = [
     { key: 'xhs', name: '小红书', short: '红书', color: '#ff2442', val: heroDiag?.xhs ? xViews : 0 },
     { key: 'dy',  name: '抖音',   short: '抖音', color: '#18181b', val: heroDiag?.dy ? dPlays : 0 },
-    { key: 'wx',  name: '视频号', short: '视频', color: '#f59e0b', val: heroDiag?.wx ? wPlays : 0 },
-    { key: 'bili',name: 'B站',    short: 'B站',  color: '#00a1d6', val: bPlays || 0 },
-    { key: 'x',   name: 'X',      short: 'X',    color: '#0f1419', val: xTwPlays || 0 },
-    { key: 'yt',  name: 'YouTube',short: 'YT',   color: '#ff0033', val: ytPlays || 0 }
+    { key: 'wx',  name: '视频号', short: '视频', color: '#f59e0b', val: heroDiag?.wx ? wPlays : 0 }
   ];
   const segHtml = totViews > 0
     ? shareSegs.filter(s => s.val > 0).map(s => {
@@ -1524,7 +1538,7 @@ function renderOverview() {
       }).join('')
     : '<i style="width:100%;background:#e5e7eb"></i>';
   const segLegend = totViews > 0
-    ? shareSegs.filter(s => s.val > 0 || s.key === 'bili').map(s => {
+    ? shareSegs.filter(s => s.val > 0).map(s => {
         const rawP = totViews > 0 ? (s.val / totViews) * 100 : 0;
         const pctTxt = s.val > 0 && rawP < 1
           ? (rawP < 0.1 ? '<0.1%' : `${rawP.toFixed(1)}%`)
@@ -1541,9 +1555,6 @@ function renderOverview() {
     { key: 'xhs', name: '小红书', val: heroDiag?.xhs ? fmtNum(xViews) : null, stale: Boolean(heroDiag?.xhs?.stale), staleFrom: heroDiag?.xhs?.stale_from },
     { key: 'dy',  name: '抖音',   val: heroDiag?.dy ? fmtNum(dPlays) : null,  stale: Boolean(heroDiag?.dy?.stale),  staleFrom: heroDiag?.dy?.stale_from },
     { key: 'wx',  name: '视频号', val: heroDiag?.wx ? fmtNum(wPlays) : null,  stale: Boolean(heroDiag?.wx?.stale),  staleFrom: heroDiag?.wx?.stale_from },
-    { key: 'bili',name: 'B站',    val: bPlays != null ? fmtNum(bPlays) : null, stale: Boolean(heroDiag?.bili?.stale), staleFrom: heroDiag?.bili?.stale_from, unpubVal: '待发' },
-    { key: 'x',   name: 'X',      val: xTwPlays != null ? fmtNum(xTwPlays) : null, unpubVal: '待开', unpubTip: '暂未开通运营' },
-    { key: 'yt',  name: 'YouTube',val: ytPlays != null ? fmtNum(ytPlays) : null,  unpubVal: '待开', unpubTip: '暂未开通运营' },
   ].filter(row => isOvPlatOn(row.key)).map(row => {
     const st = ph[row.key] || {};
     const pub = isEpPublished(heroDiag, row.key);
@@ -1554,9 +1565,11 @@ function renderOverview() {
         : `${row.name} ${row.val}`;
       return { ...row, standby: false, isStale: row.stale, tip };
     }
+    if (st.status === 'auth_expired') {
+      return { ...row, val: '待登录', standby: true, isStale: true, tip: `${row.name} 登录已过期，扫码后补采` };
+    }
     if (pub && hasErr) {
-      const shortErr = st.status === 'auth_expired' ? '掉登录' : '采失败';
-      return { ...row, val: shortErr, standby: true, isStale: true, tip: `${row.name} 已发布，本次${platErrText(st)}待补采` };
+      return { ...row, val: '采失败', standby: true, isStale: true, tip: `${row.name} 已发布，本次${platErrText(st)}待补采` };
     }
     if (pub) {
       return { ...row, val: '待同步', standby: true, isStale: false, tip: `${row.name} 已发布，待下次采集同步` };
@@ -1566,7 +1579,7 @@ function renderOverview() {
   });
 
   const heroCard = `<section class="card hero-stage">
-    <h2 class="card-title hero-card-title">最新发布</h2>
+    <h2 class="card-title hero-card-title">作品回顾</h2>
     ${coverUrl ? `<div class="hero-amb" style="background-image:url('${safeCssUrl(coverUrl)}')"></div>` : ''}
     <div class="cover-stage">
       <div class="cover-float">
@@ -1580,7 +1593,7 @@ function renderOverview() {
       <div class="hero-top">
         <div class="hero-nav">
           <button class="hero-nav-btn" data-hero-ep="${h(prevEp?.id || '')}" title="Q" ${prevEp ? '' : 'disabled'}>‹ 上一期</button>
-          <span class="hero-nav-cur">${h(heroDiag?.id || '暂无')}</span>
+          <span class="hero-nav-cur">${h(heroDiag?.id || '暂无')}${heroPool.length ? ` · ${heroIdx + 1}/${heroPool.length}` : ''}</span>
           <button class="hero-nav-btn" data-hero-ep="${h(nextEp?.id || '')}" title="E" ${nextEp ? '' : 'disabled'}>下一期 ›</button>
         </div>
         <div class="hero-title-block">
@@ -1595,9 +1608,9 @@ function renderOverview() {
         <div class="hm-cell is-primary"><span>全端播放</span><b class="num">${hasAnyPlatData ? fmtNum(totViews) : '—'}</b></div>
         <div class="hm-cell is-primary"><span>总互动</span><b class="num">${hasAnyPlatData ? fmtNum(totInter) : '—'}</b></div>
         <div class="hm-cell is-primary"><span>互动率</span><b class="num">${interRate}</b></div>
-        <div class="hm-cell"><span>封面点击</span><b class="num">${ctrVal}</b></div>
-        <div class="hm-cell"><span>2s跳出</span><b class="num">${exit2sVal}</b></div>
-        <div class="hm-cell"><span>5s完播</span><b class="num">${fin5sVal}</b></div>
+        <div class="hm-cell" title="仅小红书双列入口提供封面点击率（抖音/视频号无封面点击率）"><span>红书封面点击</span><b class="num">${ctrVal}</b></div>
+        <div class="hm-cell" title="${h(exit2sTip)}"><span>2s跳出</span><b class="num">${exit2sVal}</b></div>
+        <div class="hm-cell" title="${h(fin5sTip)}"><span>5s完播</span><b class="num">${fin5sVal}</b></div>
       </div>
       <div class="hero-share-wrap">
         <div class="hero-share-bar">${segHtml}</div>
@@ -1606,25 +1619,23 @@ function renderOverview() {
     </div>
   </section>`;
 
-  // Left-Top Col 2: Total Fans, Platform Share Bar & 30d Daily Net Fan Growth
+  // Left-Top Col 2: Total Fans (5 platforms: xhs/dy/wx/gzh/x, no Bilibili), Platform Share Bar & Daily Net Fan Growth
   const collectedShort = dash.collected_at ? dash.collected_at.slice(5, 16) : '';
   const fgrowth = state.fan_growth || {};
   const byPlat = fgrowth.by_platform || {};
-  const todayBreak = [['xhs', '小红书'], ['dy', '抖音'], ['wx', '视频号'], ['bili', 'B站']]
+  const todayBreak = [['xhs', '小红书'], ['dy', '抖音'], ['wx', '视频号'], ['gzh', '公众号'], ['x', 'Twitter']]
     .map(([k, n]) => `${n} ${fmtSigned(byPlat[k] ?? 0)}`).join(' / ');
   const growthPill = (label, val, tip) => {
     const cls = val > 0 ? 'is-up' : (val < 0 ? 'is-down' : 'is-flat');
     return `<span class="growth-pill ${cls}" ${tip ? `title="${h(tip)}"` : ''}><span>${label}</span><b class="num">${fmtSigned(val)}</b></span>`;
   };
-  const biliFanTip = ps.bili?.fans_offset
-    ? `B站从 0 起算（号内实际 ${fmtNum(ps.bili.raw_fans)} 粉，已扣历史基数 ${ps.bili.fans_offset}；超过 1000 粉后恢复按总数计）`
-    : 'B站粉丝';
   const fanSegs = [
-    { key: 'xhs',  name: '小红书', color: 'var(--xhs)',  val: Number(ps.xhs?.fans || 0),  tip: '小红书当前粉丝' },
-    { key: 'dy',   name: '抖音',   color: 'var(--dy)',   val: Number(ps.dy?.fans || 0),   tip: '抖音当前粉丝' },
-    { key: 'wx',   name: '视频号', color: 'var(--wx)',   val: Number(ps.wx?.fans || 0),   tip: '视频号当前粉丝' },
-    { key: 'bili', name: 'B站',    color: 'var(--bili)', val: Number(ps.bili?.fans || 0), tip: biliFanTip }
-  ];
+    { key: 'xhs', name: '小红书', color: 'var(--xhs)', val: Number(ps.xhs?.fans || 0), tip: '小红书当前粉丝' },
+    { key: 'dy',  name: '抖音',   color: 'var(--dy)',  val: Number(ps.dy?.fans || 0),  tip: '抖音当前粉丝' },
+    { key: 'gzh', name: '公众号', color: 'var(--gzh)', val: Number(ps.gzh?.fans || 0), tip: '公众号当前粉丝' },
+    { key: 'x',   name: 'Twitter',color: 'var(--x)',   val: Number(ps.x?.fans || 0),   tip: 'Twitter 关注者' },
+    { key: 'wx',  name: '视频号', color: 'var(--wx)',  val: Number(ps.wx?.fans || 0),  tip: '视频号当前粉丝' }
+  ].filter(s => isOvPlatOn(s.key));
   const fanTotal = fanSegs.reduce((a, s) => a + s.val, 0) || Number(fg.total_fans || 0);
   const fanBarHtml = fanTotal > 0
     ? fanSegs.filter(s => s.val > 0).map(s => {
@@ -1633,16 +1644,17 @@ function renderOverview() {
         return `<span class="fan-seg" style="width:${p.toFixed(2)}%;background:${s.color}"><em>${pctTxt}</em></span>`;
       }).join('')
     : '<span class="fan-seg is-empty" style="width:100%;background:#e5e7eb"></span>';
-  const issuePlats = [['xhs', '小红书'], ['dy', '抖音'], ['wx', '视频号'], ['bili', 'B站']].filter(([k]) => ph[k]?.status && ph[k].status !== 'ok');
+  const issuePlats = [['xhs', '小红书'], ['dy', '抖音'], ['wx', '视频号'], ['gzh', '公众号'], ['x', 'Twitter']].filter(([k]) => ph[k]?.status && ph[k].status !== 'ok');
   const fanTagsHtml = fanSegs.map(s => {
     const p = fanTotal > 0 ? (s.val / fanTotal) * 100 : 0;
     const st = ph[s.key] || {};
     const isStale = Boolean(ps[s.key]?.stale || st.stale);
     const hasErr = Boolean(st.status && st.status !== 'ok');
+    const valStr = (s.val === 0 && st.status === 'auth_expired') ? '待登录' : fmtNum(s.val);
     const note = isStale
       ? `（本次${platErrText(st)}，暂沿用 ${shortDate(String(st.stale_from || ps[s.key]?.stale_from || '').slice(0, 10)) || '上次'} 数据）`
-      : (hasErr ? `（本次${platErrText(st)}，暂无历史缓存）` : '');
-    return `<span class="fs-tag ${isStale || hasErr ? 'is-stale' : ''}" ${(isStale || hasErr) && note ? `title="${h(`${s.name}${note}`)}"` : ''}><i style="background:${s.color}"></i><span>${s.name}</span><b class="num">${fmtNum(s.val)}</b>${isStale ? '<em>旧</em>' : ''}</span>`;
+      : (hasErr ? `（本次${platErrText(st)}，扫码后补采）` : '');
+    return `<span class="fs-tag ${isStale || hasErr ? 'is-stale' : ''}" ${(isStale || hasErr) && note ? `title="${h(`${s.name}${note}`)}"` : ''}><i style="background:${s.color}"></i><span>${s.name}</span><b class="num">${valStr}</b>${isStale ? '<em>旧</em>' : ''}</span>`;
   }).join('');
 
   const growthCard = `<section class="card growth-card">
@@ -1672,7 +1684,7 @@ function renderOverview() {
           <span><i style="background:var(--xhs)"></i>小红书</span>
           <span><i style="background:var(--dy)"></i>抖音</span>
           <span><i style="background:var(--wx)"></i>视频号</span>
-          <span><i style="background:var(--bili, #00a1d6)"></i>B站</span>
+          <span><i style="background:#07c160"></i>公众号</span>
         </div>
       </div>
       ${netFansSVG(state.fans_net || [], videos, (dash.collected_at || '').slice(0, 10), byPlat)}
@@ -1772,7 +1784,62 @@ function renderOverview() {
       </div>
     </article>`;
 
-  const hx = heroDiag?.xhs, hd = heroDiag?.dy, hw = heroDiag?.wx, hb = heroDiag?.bili;
+  const socialCard = ({ key, color, rolesHtml, metricLbl, metricVal, chipTxt, chipCls = 'soft', sparkLbl, series, labels, curIdx, unit = '阅读', kpis }) => `
+    <article class="card plat-card">
+      <div class="pc-top"><span class="pc-brand">${platLogo(key)}${h(PLAT_META[key]?.name || key)}</span>${rolesHtml}</div>
+      <div class="pc-metric-block">
+        <div class="pc-metric-lbl">${h(metricLbl)}</div>
+        <div class="pc-num num">${h(metricVal)}</div>
+        <div class="pc-chip-row"><span class="delta-chip ${h(chipCls)}">${h(chipTxt)}</span></div>
+      </div>
+      <div class="pc-spark-wrap">
+        <span class="pc-span-lbl">${h(sparkLbl)}</span>
+        <div class="pc-spark">${episodeBarsSVG(series, labels, curIdx, color, [], unit)}</div>
+      </div>
+      <div class="pc-kpis">
+        ${kpis.map(([lbl, val]) => `<div class="pc-k"><div class="pc-k-label">${h(lbl)}</div><div class="pc-k-val num">${h(val)}</div></div>`).join('')}
+      </div>
+    </article>`;
+
+  const hx = heroDiag?.xhs, hd = heroDiag?.dy, hw = heroDiag?.wx;
+  const spData = dash.social_platforms || {};
+  const gzhD = spData.gzh || {};
+  const xD = spData.x || {};
+
+  // 公众号真实有效指标与近期文章阅读柱图
+  const gzhItems = (gzhD.items || []).filter(it => it && it.title);
+  const gzhWithViews = gzhItems.filter(it => it.views != null && Number(it.views) >= 0);
+  const gzhAsc = [...gzhWithViews].reverse();
+  const gzhReads = gzhWithViews.reduce((a, it) => a + Number(it.views || 0), 0);
+  const gzhLikes = gzhItems.reduce((a, it) => a + Number(it.likes || 0), 0);
+  const gzhShares = gzhItems.reduce((a, it) => a + Number(it.shares || 0), 0);
+  const gzhComments = gzhItems.reduce((a, it) => a + Number(it.comments || 0), 0);
+  const gzhAvgReads = gzhWithViews.length ? Math.round(gzhReads / gzhWithViews.length) : 0;
+  const gzhLatestRead = gzhWithViews[0]?.views ?? null;
+  const gzhDelta30 = Number(gzhD.delta_30d || 0);
+  const gzhRolesHtml = `<div class="pc-role-group">
+    <span class="pc-role num${gzhDelta30 > 0 ? ' is-gain' : gzhDelta30 < 0 ? ' is-drop' : ' is-flat'}">30日 ${fmtSigned(gzhDelta30)}</span>
+    <span class="pc-role num is-flat">粉 ${fmtNum(ps.gzh?.fans ?? fg.gzh_fans ?? 0)}</span>
+  </div>`;
+
+  // Twitter 真实有效指标与近期推文曝光柱图
+  const twItems = (xD.items || []).filter(it => it && it.title);
+  const twWithViews = twItems.filter(it => it.views != null && Number(it.views) > 0);
+  const twSeriesSrc = twWithViews.length ? [...twWithViews].reverse() : [...twItems].reverse();
+  const twViews = twItems.reduce((a, it) => a + Number(it.views || 0), 0);
+  const twLikes = twItems.reduce((a, it) => a + Number(it.likes || 0), 0);
+  const twComments = twItems.reduce((a, it) => a + Number(it.comments || 0), 0);
+  const twShares = twItems.reduce((a, it) => a + Number(it.shares || 0), 0);
+  const twFavs = twItems.reduce((a, it) => a + Number(it.favs || 0), 0);
+  const twEng = twLikes + twComments + twShares + twFavs;
+  const twAvgViews = twWithViews.length ? Math.round(twViews / twWithViews.length) : 0;
+  const twEngRate = twViews > 0 ? `${(twEng / twViews * 100).toFixed(1)}%` : '—';
+  const twLatestViews = twWithViews[0]?.views ?? null;
+  const twRolesHtml = `<div class="pc-role-group">
+    <span class="pc-role num is-flat">粉 ${fmtNum(ps.x?.fans ?? fg.x_fans ?? 0)}</span>
+    <span class="pc-role num is-flat">${fmtNum(xD.total_posts || 0)} 帖</span>
+  </div>`;
+
   const allPlatCardHtml = {
     xhs: epCard({
       key: 'xhs', color: '#ff2442', fans: ps.xhs?.fans ?? fg.xhs_fans,
@@ -1804,20 +1871,53 @@ function renderOverview() {
         ['扩散率', pct(hw?.social_spread_rate_pct)],
       ],
     }),
-    bili: epCard({
-      key: 'bili', color: '#00a1d6', fans: ps.bili?.fans ?? fg.bili_fans,
-      getPlays: v => v.bili?.plays, gain: hb?.net_fans, roleHint: '本期未跟发',
+    gzh: socialCard({
+      key: 'gzh',
+      color: '#07c160',
+      rolesHtml: gzhRolesHtml,
+      metricLbl: gzhLatestRead != null ? '最新篇阅读' : '实测总阅读',
+      metricVal: gzhLatestRead != null ? fmtNum(gzhLatestRead) : fmtNum(gzhReads),
+      chipTxt: `篇均 ${fmtNum(gzhAvgReads)} 阅读`,
+      chipCls: gzhLatestRead != null && gzhAvgReads > 0 && gzhLatestRead >= gzhAvgReads ? '' : 'soft',
+      sparkLbl: `近${gzhAsc.length}篇阅读趋势`,
+      series: gzhAsc.map(it => Number(it.views || 0)),
+      labels: gzhAsc.map(it => `${shortDate(it.publish_date)} ${String(it.title || '').slice(0, 14)}`),
+      curIdx: Math.max(0, gzhAsc.length - 1),
+      unit: '阅读',
       kpis: [
-        ['赞藏', fmtNum(sumN(hb?.likes, hb?.favs))],
-        ['投币', fmtNum(hb?.coins)],
-        ['3s跳出', pct(hb?.exit3s_pct)],
-        ['完播率', pct(hb?.completion_rate_pct)],
+        ['累计发文', `${fmtNum(gzhD.total_posts || gzhItems.length)} 篇`],
+        ['实测总阅读', gzhReads ? fmtNum(gzhReads) : '—'],
+        ['点赞/在看', gzhLikes ? fmtNum(gzhLikes) : '—'],
+        ['转发/留言', `${fmtNum(gzhShares)}/${fmtNum(gzhComments)}`],
       ],
     }),
-    x: standbyCard('x', '#94a3b8', '#cbd5e1', [['曝光', '—'], ['互动', '—'], ['书签', '—'], ['已发', '0 条']]),
-    yt: standbyCard('yt', '#fb7185', '#fecdd3', [['播放', '—'], ['赞藏', '—'], ['均CTR', '—'], ['已发', '0 条']]),
+    x: socialCard({
+      key: 'x',
+      color: '#0f1419',
+      rolesHtml: twRolesHtml,
+      metricLbl: twLatestViews != null ? '最新帖曝光' : '近期总互动',
+      metricVal: twLatestViews != null ? fmtNum(twLatestViews) : fmtNum(twEng),
+      chipTxt: twAvgViews > 0 ? `篇均 ${fmtNum(twAvgViews)} 曝光` : `单帖最高 ${fmtNum(Math.max(0, ...twItems.map(it => Number(it.likes || 0) + Number(it.comments || 0) + Number(it.shares || 0) + Number(it.favs || 0))))} 互动`,
+      chipCls: twLatestViews != null && twAvgViews > 0 && twLatestViews >= twAvgViews ? '' : 'soft',
+      sparkLbl: twWithViews.length ? `近${twSeriesSrc.length}帖曝光趋势` : `近${twSeriesSrc.length}帖互动趋势`,
+      series: twSeriesSrc.map(it => twWithViews.length ? Number(it.views || 0) : (Number(it.likes || 0) + Number(it.comments || 0) + Number(it.shares || 0) + Number(it.favs || 0))),
+      labels: twSeriesSrc.map(it => `${shortDate(it.publish_date)} ${String(it.title || '').slice(0, 14)}`),
+      curIdx: Math.max(0, twSeriesSrc.length - 1),
+      unit: twWithViews.length ? '曝光' : '互动',
+      kpis: twViews > 0 ? [
+        ['近期总曝光', fmtNum(twViews)],
+        ['赞/回复', `${fmtNum(twLikes)}/${fmtNum(twComments)}`],
+        ['转发/收藏', `${fmtNum(twShares)}/${fmtNum(twFavs)}`],
+        ['互动率', twEngRate],
+      ] : [
+        ['累计发帖', `${fmtNum(xD.total_posts || 0)} 帖`],
+        ['近期点赞', fmtNum(twLikes)],
+        ['近期回复', fmtNum(twComments)],
+        ['最高单帖', `${fmtNum(Math.max(0, ...twItems.map(it => Number(it.likes || 0) + Number(it.comments || 0) + Number(it.shares || 0) + Number(it.favs || 0))))} 互动`],
+      ],
+    }),
   };
-  const enabledPlatKeys = OV_PLAT_KEYS.filter(k => isOvPlatOn(k));
+  const enabledPlatKeys = OV_PLAT_KEYS.filter(k => isOvPlatOn(k) && allPlatCardHtml[k]);
   const platCards = `<section class="ov-plat-6" style="--ov-plat-cols:${Math.max(1, enabledPlatKeys.length)}">
     ${enabledPlatKeys.map(k => allPlatCardHtml[k]).join('')}
   </section>`;
@@ -2186,15 +2286,367 @@ function splitPubContent(raw) {
   return { body, hashtags };
 }
 
+function getStageArticlesPool() {
+  if (!articlesData) return [];
+  return articleStageView === 'scheduled'
+    ? (articlesData.scheduled || [])
+    : (articlesData.drafts || []);
+}
+
+function filterArticlesByChannel(items, chan) {
+  const list = Array.isArray(items) ? items : [];
+  if (!chan || chan === 'all' || chan === 'active') return list;
+  return list.filter(x => (x.channel || 'gzh') === chan);
+}
+
+async function fetchArticlesList(force = false) {
+  if (articlesLoading && !force) return;
+  articlesLoading = true;
+  try {
+    const r = await fetch('/api/articles', { cache: 'no-store' });
+    if (r.ok) {
+      articlesData = await r.json();
+      const stagePool = getStageArticlesPool();
+      const filtered = filterArticlesByChannel(stagePool, articleChannelFilter);
+      const pool = filtered.length ? filtered : stagePool;
+      if (!activeArticleKey || !pool.some(x => x.id === activeArticleKey)) {
+        activeArticleKey = pool[0]?.id || '';
+      }
+      if (activeArticleKey) {
+        const [st, ...rest] = activeArticleKey.split(':');
+        await fetchArticleDoc(st, rest.join(':'), null, false);
+      } else {
+        activeArticleDoc = null;
+      }
+    }
+  } finally {
+    articlesLoading = false;
+    if (tab === 'articles') render();
+  }
+}
+
+async function fetchArticleDoc(stage, filename, style = null, doRender = true) {
+  if (!filename) { activeArticleDoc = null; if (doRender) render(); return; }
+  const q = new URLSearchParams({ stage, filename });
+  if (style) q.set('style', style);
+  const r = await fetch(`/api/articles/read?${q.toString()}`, { cache: 'no-store' });
+  if (r.ok) {
+    activeArticleDoc = await r.json();
+    activeArticleKey = activeArticleDoc.id;
+    articleShowXSync = Boolean(activeArticleDoc.channel === 'x' || String(activeArticleDoc.x_copy || '').trim());
+  }
+  if (doRender) render();
+}
+
+function showNewArticleModal(presetTitle = '', presetChannel = 'gzh') {
+  const pendingTopics = (state?.topics || [])
+    .filter(t => t.decision !== 'confirmed' && !t.episode_id && t.title)
+    .slice(0, 14);
+  openModal(`
+    <div class="modal-head"><h3>新建文章（同步 Obsidian · 02_待发）</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
+    ${pendingTopics.length ? `<div class="modal-field">
+      <span>从选题库一键填入（可选）</span>
+      <div class="art-topic-chips">
+        ${pendingTopics.map(t => `<button type="button" class="art-topic-chip ${t.title === presetTitle ? 'active' : ''}" data-art-pick-topic="${h(t.title)}">${h(cutStr(t.title, 22))}</button>`).join('')}
+      </div>
+    </div>` : ''}
+    <div class="modal-field"><span>文章标题</span><input id="newArtTitleIn" value="${h(presetTitle)}" placeholder="例如：AI 时代，为什么判断力比执行力更稀缺"></div>
+    <div class="modal-field"><span>目标发布渠道</span>
+      <select id="newArtChannelSel" class="wb-select">
+        <option value="gzh" ${presetChannel === 'gzh' ? 'selected' : ''}>微信公众号（长文排版 + HTML）</option>
+        <option value="xhs_dy" ${presetChannel === 'xhs_dy' ? 'selected' : ''}>红抖图文（小红书 / 抖音图文版）</option>
+        <option value="x" ${presetChannel === 'x' ? 'selected' : ''}>Twitter (X)（长帖 / 跨境实历专发）</option>
+      </select>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-action="close-modal">取消</button>
+      <button class="btn btn-dark" data-action="confirm-art-new">创建并打开编辑</button>
+    </div>
+  `);
+  setTimeout(() => $('newArtTitleIn')?.focus(), 50);
+}
+
+function renderArticleStudio() {
+  if (!articlesData && !articlesLoading) {
+    setTimeout(() => fetchArticlesList(false), 0);
+  }
+  const draftsList = articlesData?.drafts || [];
+  const schedList = articlesData?.scheduled || [];
+  const stagePool = articleStageView === 'scheduled' ? schedList : draftsList;
+  const covers = articlesData?.covers || [];
+  const styles = articlesData?.styles || [
+    { id: 'zen', name: '留白禅意' },
+    { id: 'minimal', name: '极简黑白' },
+    { id: 'medium', name: 'Medium 随笔' },
+    { id: 'stripe', name: 'Stripe 文档' },
+    { id: 'ft', name: 'FT 商业分析' },
+  ];
+
+  const gzhCnt = filterArticlesByChannel(stagePool, 'gzh').length;
+  const xhsCnt = filterArticlesByChannel(stagePool, 'xhs_dy').length;
+  const xCnt = filterArticlesByChannel(stagePool, 'x').length;
+  const visibleDrafts = filterArticlesByChannel(stagePool, articleChannelFilter);
+
+  const doc = activeArticleDoc;
+  const curStyle = doc?.style || 'zen';
+  const styleName = (styles.find(s => s.id === curStyle) || {}).name || '留白禅意';
+  const curChan = doc?.channel || 'gzh';
+  const isGzh = curChan === 'gzh';
+  const isX = curChan === 'x';
+  const isXhsDy = curChan === 'xhs_dy';
+  const isScheduledStage = doc?.stage === 'scheduled';
+  const chanBadgeMap = { gzh: '公众号', xhs_dy: '红抖', x: 'X' };
+
+  const stageTabsHtml = `<div class="art-chan-pills" role="tablist" aria-label="文章状态文件夹">
+    <button type="button" class="${articleStageView === 'draft' ? 'active' : ''}" data-art-stage="draft" title="对应本地文件夹：主线内容/02_待发/">待发<span class="num">${draftsList.length}</span></button>
+    <button type="button" class="${articleStageView === 'scheduled' ? 'active' : ''}" data-art-stage="scheduled" title="对应本地文件夹：主线内容/03_已定时/">已定时<span class="num">${schedList.length}</span></button>
+  </div>`;
+
+  const chanTabsHtml = `<div class="art-chan-pills" role="tablist" aria-label="文章平台分类">
+    <button type="button" class="${articleChannelFilter === 'all' ? 'active' : ''}" data-art-chan="all">全部<span class="num">${stagePool.length}</span></button>
+    <button type="button" class="${articleChannelFilter === 'gzh' ? 'active' : ''}" data-art-chan="gzh">公众号<span class="num">${gzhCnt}</span></button>
+    <button type="button" class="${articleChannelFilter === 'xhs_dy' ? 'active' : ''}" data-art-chan="xhs_dy">红抖图文<span class="num">${xhsCnt}</span></button>
+    <button type="button" class="${articleChannelFilter === 'x' ? 'active' : ''}" data-art-chan="x">Twitter (X)<span class="num">${xCnt}</span></button>
+  </div>`;
+
+  const navItemsHtml = visibleDrafts.map(it => {
+    const ch = it.channel || 'gzh';
+    const isSched = it.stage === 'scheduled' || Boolean(it.scheduled_at);
+    const badgeCls = `is-${ch}`;
+    const badgeTxt = chanBadgeMap[ch] || '公众号';
+    const rightTxt = isSched && it.scheduled_at ? `定时 ${it.scheduled_at.slice(5, 16)}` : `${fmtNum(it.word_count)} 字`;
+    return `<button type="button" class="art-nav-item ${it.id === activeArticleKey ? 'active' : ''}" data-art-pick="${h(it.id)}" title="${h(it.title)}">
+      <div class="art-nav-title">${h(it.title || it.stem || '未命名文章')}</div>
+      <div class="art-nav-meta">
+        <span class="art-nav-badge ${badgeCls}">${h(badgeTxt)}</span>
+        <span>${h(rightTxt)}</span>
+      </div>
+    </button>`;
+  }).join('');
+
+  const headHtml = `<div class="art-head-bar">
+    <div class="art-head-left">
+      <h2 class="page-title">文字审批</h2>
+      ${stageTabsHtml}
+      ${chanTabsHtml}
+    </div>
+    <div class="studio-tools">
+      <button type="button" class="btn btn-sm" data-tab="topics">去选题库挑题</button>
+      <button type="button" class="btn btn-dark btn-sm" data-action="art-new-modal">+ 新建文章</button>
+      <button type="button" class="btn btn-sm" data-action="art-reload">↻ 重载</button>
+    </div>
+  </div>`;
+
+  if (!articlesData) {
+    return `<div class="art-screen">${headHtml}<div class="card studio-empty"><h3>正在读取 Obsidian 文章库…</h3></div></div>`;
+  }
+  if (!visibleDrafts.length || !doc) {
+    return `<div class="art-screen">${headHtml}<div class="card studio-empty">
+      <div class="se-ico">✓</div>
+      <h3>${articleStageView === 'scheduled' ? '「03_已定时」中暂无文章' : '当前分类下暂无待发文章'}</h3>
+      <p>${articleStageView === 'scheduled'
+        ? '在「待发」里点「一键定时发布」或「审核通过 · 挪入已定时」后，文件会自动挪入本地 03_已定时/ 文件夹。'
+        : '点击「+ 新建文章」或去「选题策划」点「→ 写文章」，会直接创建到 Obsidian 主线内容/02_待发/。'}</p>
+      <div class="se-act">
+        <button type="button" class="btn btn-dark" data-action="art-new-modal">+ 新建文章</button>
+        <button type="button" class="btn" data-tab="topics">去选题策划</button>
+      </div>
+    </div></div>`;
+  }
+
+  const titleLen = String(doc?.title || '').length;
+  const titleMax = isXhsDy ? 20 : 64;
+  const xLen = String(doc?.x_copy || '').length;
+  const gzhCover = doc?.cover_url || '';
+  const vertCoverObj = covers.find(c => c.name.startsWith('3比4') && (doc?.stem && c.name.includes(doc.stem.slice(0, 10))));
+  const previewTitle = isX ? 'X 长帖预览' : (isXhsDy ? '图文预览' : '公众号预览');
+  const showXBox = isX || articleShowXSync;
+  const folderName = doc?.folder || (isScheduledStage ? '03_已定时' : '02_待发');
+
+  return `<div class="art-screen">
+    ${headHtml}
+    <div class="art-workspace ${articleNavOpen ? '' : 'is-nav-collapsed'}">
+      ${articleNavOpen ? `
+      <!-- Left Sidebar: 竖向文章列表 + 贴边 ‹ 收缩箭头 -->
+      <aside class="card art-nav-col">
+        <div class="art-nav-head">
+          <div class="art-nav-head-l"><b>${articleStageView === 'scheduled' ? '已定时' : '待发列表'}</b><span>${visibleDrafts.length} 篇</span></div>
+          <button type="button" class="art-nav-arrow" data-action="art-toggle-nav" title="收起文章列表" aria-label="收起文章列表">‹</button>
+        </div>
+        <div class="art-nav-list" id="artNavList">${navItemsHtml}</div>
+      </aside>
+      ` : `
+      <!-- Collapsed Left Edge Rail: 贴边 › 展开箭头 -->
+      <button type="button" class="art-nav-rail" data-action="art-toggle-nav" title="展开文章列表（${visibleDrafts.length} 篇）" aria-label="展开文章列表">
+        <span class="art-nav-arrow">›</span>
+        <span class="art-nav-rail-lbl">文章列表</span>
+        <span class="art-nav-rail-cnt">${visibleDrafts.length}</span>
+      </button>
+      `}
+      <!-- Column 1: 渠道自适应预览（纯阅读滚动，不绑封面 click 放大，杜绝误跳封面） -->
+      <section class="card art-col">
+        <div class="stage-col-head">
+          <h3 class="card-title stage-col-title">${previewTitle}</h3>
+          <div style="display:flex;align-items:center;gap:6px">
+            ${isGzh ? `<select id="artStyleSel" class="sel-pill" style="padding:3px 8px;font-size:var(--fs-xs)">
+              ${styles.map(s => `<option value="${h(s.id)}" ${s.id === curStyle ? 'selected' : ''}>${h(s.name)}</option>`).join('')}
+            </select>` : ''}
+            <button type="button" class="btn btn-sm" data-action="art-fullscreen-preview" title="单独弹出大屏审全文">放大预览</button>
+            ${isGzh
+              ? `<button type="button" class="btn btn-dark btn-sm" data-action="art-copy-html">复制 HTML</button>`
+              : `<button type="button" class="btn btn-dark btn-sm" data-action="art-copy-body">复制全文</button>`}
+          </div>
+        </div>
+        <div class="art-phone-shell">
+          <div class="art-phone-bar">
+            <span>${isX ? '@sodaxai888 · Twitter (X)' : (isXhsDy ? '小红书 / 抖音图文' : `奇奇向前冲 · ${h(styleName)}`)}</span>
+            ${isGzh
+              ? `<button type="button" class="art-pub-copy" data-action="art-refresh-html" ${articleBusy ? 'disabled' : ''}>↻ 刷新并导出 HTML</button>`
+              : `<span>${fmtNum(doc?.word_count || 0)} 字</span>`}
+          </div>
+          <div class="art-phone-scroll" id="artPhoneScroll">
+            ${isX ? `
+              <div class="art-x-head">
+                <div class="art-x-avatar">S</div>
+                <div><div style="font-weight:var(--fw-bold);font-size:var(--fs-body)">苏打 Soda</div><div style="font-size:var(--fs-xs);color:var(--muted)">@sodaxai888 · Twitter (X) 专发</div></div>
+              </div>
+              <div class="art-x-notice">合规提醒：跨境金融 / 港卡等实历教程仅发 Twitter (X)，严禁同步小红书、抖音。</div>
+            ` : (gzhCover ? `<img class="art-phone-cov" src="${h(gzhCover)}" alt="${h(doc?.title || '')}">` : '')}
+            <div class="art-phone-head">
+              <h4 id="artPhoneHeadTitle">${h(doc?.title || '未命名文章')}</h4>
+              <span>${isX ? 'X Article / Thread' : (isXhsDy ? '小红书 · 抖音长图文' : '奇奇向前冲')} · ${fmtNum(doc?.word_count || 0)} 字${isGzh && doc?.html_file ? ` · 已导出 HTML` : ''}</span>
+            </div>
+            <div id="artHtmlPreview" class="art-html-preview">${doc?.html || ''}</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Column 2: 纯编辑（已自动隐藏顶部 YAML 元数据，写回 Obsidian 自动保留原属性） / 封面审核 -->
+      <section class="card art-col">
+        <div class="stage-col-head">
+          <div class="view-toggle">
+            <button type="button" class="${articleMidTab === 'edit' ? 'active' : ''}" data-art-tab="edit">纯编辑（同步 Ob）</button>
+            <button type="button" class="${articleMidTab === 'cover' ? 'active' : ''}" data-art-tab="cover">封面审核（${gzhCover ? '1' : '0'}/2）</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px">
+            ${articleMidTab === 'edit'
+              ? `<button type="button" class="btn btn-sm" data-action="art-save" ${articleBusy ? 'disabled' : ''}>💾 保存同步 Obsidian</button>`
+              : `<button type="button" class="btn btn-dark btn-sm" data-action="art-gen-cover-modal">✨ 一键生成封面</button>`}
+          </div>
+        </div>
+        <div class="art-mid-body ${articleMidTab === 'cover' ? 'is-scroll' : ''}">
+          ${articleMidTab === 'edit' ? `
+            <textarea id="artMdIn" class="art-md-area" spellcheck="false" placeholder="直接在这里编辑正文 Markdown，保存后实时写回 Obsidian 原文件…">${h(doc?.content || '')}</textarea>
+          ` : `
+            <div class="art-cov-grid">
+              <div class="art-cov-card">
+                <div class="art-pub-box-head"><b>2.35:1 公众号横封</b><span>${h(doc?.cover_name || '未绑定')}</span></div>
+                <div class="art-cov-preview" ${gzhCover ? `data-zoom="${h(gzhCover)}"` : ''}>
+                  ${gzhCover ? `<img src="${h(gzhCover)}" alt="公众号横封">` : '<span class="card-note">暂未绑定横封，点右上角「✨ 一键生成封面」或下方选择</span>'}
+                </div>
+                <select id="artCoverSel" class="wb-select">
+                  <option value="">不绑定封面</option>
+                  ${covers.map(c => `<option value="${h(c.name)}" ${c.name === doc?.cover_name ? 'selected' : ''}>${h(c.name)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="art-cov-card">
+                <div class="art-pub-box-head"><b>3:4 竖版封面（小红书 / 抖音图文）</b><span>${h(vertCoverObj?.name || '未匹配')}</span></div>
+                <div class="art-cov-preview" ${vertCoverObj ? `data-zoom="${h(vertCoverObj.url)}"` : ''}>
+                  ${vertCoverObj ? `<img src="${h(vertCoverObj.url)}" alt="3:4竖封">` : '<span class="card-note">如需竖封，点右上角「✨ 一键生成封面」选择 3:4 比例</span>'}
+                </div>
+              </div>
+            </div>
+          `}
+        </div>
+      </section>
+
+      <!-- Column 3: 发布配置（标题实时联动同步本地 .md；状态变更同步挪动 02_待发 / 03_已定时 / 04_已发布） -->
+      <section class="card art-col">
+        <div class="stage-col-head">
+          <h3 class="card-title stage-col-title">发布配置</h3>
+          <span class="tag ${isScheduledStage ? 'blue' : 'amber'}">${isScheduledStage ? (doc?.scheduled_at ? `定时 ${h(doc.scheduled_at.slice(5, 16))}` : '已定时') : '待发'}</span>
+        </div>
+
+        <div class="art-pub-scroll">
+          <div class="art-pub-box">
+            <div class="art-pub-box-head">
+              <span>发布归属</span>
+              <span>${h(doc?.channel_label || '公众号')}</span>
+            </div>
+            <select id="artChannelSel" class="wb-select" style="padding:6px 10px;font-size:var(--fs-meta)">
+              <option value="gzh" ${curChan === 'gzh' ? 'selected' : ''}>微信公众号（长文）</option>
+              <option value="xhs_dy" ${curChan === 'xhs_dy' ? 'selected' : ''}>红抖图文（小红书 · 抖音）</option>
+              <option value="x" ${curChan === 'x' ? 'selected' : ''}>Twitter (X) 专发</option>
+            </select>
+          </div>
+
+          <div class="art-pub-box">
+            <div class="art-pub-box-head">
+              <span>发布标题 · <b id="artTitleLen" style="color:${titleLen > titleMax ? 'var(--red)' : 'var(--ink)'}">${titleLen}</b> / ${titleMax} 字</span>
+              <button type="button" class="art-pub-copy" data-action="art-copy-title">复制</button>
+            </div>
+            <input id="artTitleIn" class="art-pub-title-in" value="${h(doc?.title || '')}" placeholder="修改标题会同步更新本地 Obsidian 文档标题">
+          </div>
+
+          ${!isX ? `<label class="art-sync-toggle">
+            <span>同时写一条 Twitter (X) 同步推文（可选）</span>
+            <input type="checkbox" id="artSyncXToggle" ${showXBox ? 'checked' : ''}>
+          </label>` : ''}
+
+          ${showXBox ? `
+            <div class="art-pub-box is-grow">
+              <div class="art-pub-box-head">
+                <span>Twitter (X) ${isX ? '发布文案' : '同步文案'} · <b>${xLen}</b> 字</span>
+                <div style="display:flex;gap:10px">
+                  <button type="button" class="art-pub-copy" data-action="art-fill-x-suggest" title="把正文前几句填入做草稿，不点不填">✨ 提炼草稿</button>
+                  <button type="button" class="art-pub-copy" data-action="art-copy-x">复制</button>
+                </div>
+              </div>
+              <textarea id="artXCopyIn" class="art-pub-x-in" placeholder="默认留空，想发 X 时自己写，或点右上角「✨ 提炼草稿」…">${h(doc?.x_copy || '')}</textarea>
+            </div>
+          ` : `
+            <div class="art-pub-box is-grow">
+              <div class="art-pub-box-head">
+                <span>${isXhsDy ? '图文配文 / 话题备注（选填）' : '公众号导语 / 摘要（选填）'}</span>
+                <button type="button" class="art-pub-copy" data-action="art-copy-summary">复制</button>
+              </div>
+              <textarea id="artSummaryIn" class="art-pub-x-in" placeholder="${isXhsDy ? '选填：小红书 / 抖音话题标签或配文备注…' : '选填：公众号推送摘要，不填则用微信默认摘要…'}">${h(doc?.summary || '')}</textarea>
+            </div>
+          `}
+        </div>
+
+        <div class="art-pub-foot">
+          <div class="art-pub-meta">
+            <span>目录：</span>
+            <b title="${h(`${folderName}/${doc?.filename || ''}`)}">${h(`${folderName}/${doc?.filename || ''}`)}</b>
+            <span class="tag tag-xs green" style="margin-left:auto">同步 Ob</span>
+          </div>
+          <div class="art-pub-row">
+            ${isScheduledStage
+              ? `<button type="button" class="btn" data-action="art-move-draft" ${articleBusy ? 'disabled' : ''}>↩ 退回待发</button>`
+              : `<button type="button" class="btn" data-action="art-save" ${articleBusy ? 'disabled' : ''}>同步到本地</button>`}
+            ${isXhsDy
+              ? `<button type="button" class="btn btn-dark" data-action="art-copy-body" ${articleBusy ? 'disabled' : ''}>复制图文正文</button>`
+              : `<button type="button" class="btn btn-dark" data-action="art-prefill-modal" ${articleBusy ? 'disabled' : ''}>${isX ? '打开 X 预填' : '一键定时发布'}</button>`}
+          </div>
+          ${isScheduledStage
+            ? `<button type="button" class="btn btn-green" style="width:100%" data-action="art-archive" ${articleBusy ? 'disabled' : ''}>✓ 我已发布 · 移入 04_已发布</button>`
+            : `<button type="button" class="btn art-pub-approve" data-action="art-move-scheduled" ${articleBusy ? 'disabled' : ''}>✓ 审核通过 · 挪入 03_已定时</button>`}
+        </div>
+      </section>
+    </div>
+  </div>`;
+}
+
 function renderStudio() {
   const studioPool = activeEpisodes();
   const ep = studioPool.find(x => `${x.stage}:${x.folder_name}` === studioEpKey) || studioPool[0];
   if (!ep) {
-    return `<div class="studio-head"><h2 class="page-title">作品审批</h2></div>
+    return `<div class="studio-head"><h2 class="page-title">视频审批</h2></div>
       <div class="card studio-empty">
         <div class="se-ico">✓</div>
-        <h3>暂无「生产中」或「待发布」的作品</h3>
-        <p>新作品立项后会出现在这里；已发布的作品数据请到「作品数据」查看。</p>
+        <h3>暂无「生产中」或「待发布」的视频</h3>
+        <p>新视频立项后会出现在这里；已发布的作品数据请到「作品数据」查看。</p>
         <div class="se-act"><button class="btn btn-dark" data-action="open-new-ep">+ 新建视频任务</button><button class="btn" data-tab="topics">去选题策划</button><button class="btn" data-tab="lab">看已发布数据</button></div>
       </div>`;
   }
@@ -2238,11 +2690,12 @@ function renderStudio() {
   return `<div class="studio-screen">
     <div class="studio-head">
       <div class="studio-head-left">
-        <h2 class="page-title">作品审批</h2>
+        <h2 class="page-title">视频审批</h2>
         ${flowHtml}
         <div class="ep-pills">${switcher}</div>
       </div>
       <div class="studio-tools">
+        <button class="btn btn-sm" data-action="open-new-ep">+ 新建视频</button>
         <button class="btn btn-sm" data-action="open-finder">📂 Finder</button>
       </div>
     </div>
@@ -2652,7 +3105,8 @@ function renderRefCodePill(code, cls = 'ref-code-pill') {
 
 function formatMaterialRefText(m) {
   if (!m) return '';
-  return `对标编号：${m.ref_code || m.id}｜${m.title || '无标题'}${m.author ? `（${m.author}）` : ''}`;
+  const url = String(m.url || m.note_url || '').trim();
+  return `对标编号：${m.ref_code || m.id}｜${m.title || '无标题'}${m.author ? `（${m.author}）` : ''}${url ? `\n原帖：${url}` : ''}`;
 }
 
 function formatCreatorRefText(c) {
@@ -2691,7 +3145,7 @@ function renderMaterialMainCell(m, { extraMetaHtml = '' } = {}) {
           ${renderRefCodePill(m.ref_code)}
           ${dur ? `<span class="mt-dur-pill" title="视频时长">${h(dur)}</span>` : ''}
           <button type="button" class="mt-op-pill is-play" data-play-material="${h(m.id)}" ${canPlay ? '' : 'disabled title="暂无视频直链，请点「原帖 ↗」查看"'}>▶ 看视频</button>
-          <button type="button" class="mt-op-pill copy-ico-btn" data-copy-material="${h(m.id)}" title="复制对标编号与标题发给 AI（AI 可自查全部字段并下载原片）" aria-label="复制对标编号">${ICO_COPY}<span>复制</span></button>
+          <button type="button" class="mt-op-pill copy-ico-btn" data-copy-material="${h(m.id)}" title="复制对标编号、标题与原帖链接，直接发给 AI 拆解" aria-label="复制对标编号">${ICO_COPY}<span>复制给AI</span></button>
           <a class="mt-op-pill xhs-search-link" href="${h(searchHref)}" ${isDy ? 'target="_blank" rel="noopener noreferrer"' : 'data-xhs-search="1" target="qc_xhs_search"'} title="建议优先点「原帖 ↗」">${isDy ? '搜索' : '直搜'}</a>
         </div>
         <div class="mt-meta-line">
@@ -2707,8 +3161,9 @@ function renderMaterialMainCell(m, { extraMetaHtml = '' } = {}) {
 
 function renderMaterialAuthorCell(m, profileMaps) {
   const aUrl = resolveSafeAuthorUrl(m, profileMaps);
+  const platLbl = itemPlatformMeta(m).label;
   const authorCell = aUrl
-    ? `<a class="mt-author-cell is-link" href="${h(aUrl)}" target="_blank" rel="noopener noreferrer" title="${h(`${m.author || '作者'} · 点击打开小红书主页 ↗`)}"><span class="mt-author-name">${h(m.author || '—')}</span><span class="mt-ext">↗</span></a>`
+    ? `<a class="mt-author-cell is-link" href="${h(aUrl)}" target="_blank" rel="noopener noreferrer" title="${h(`${m.author || '作者'} · 点击打开${platLbl}主页 ↗`)}"><span class="mt-author-name">${h(m.author || '—')}</span><span class="mt-ext">↗</span></a>`
     : `<span class="mt-author-cell" title="${h(`${m.author || '—'}（暂无含 token 主页链接，防风控已禁用裸链直跳；建议点下方「原帖 ↗」进主页）`)}">${h(m.author || '—')}</span>`;
   return `<td>
     <div class="mt-author-stack">
@@ -3645,18 +4100,28 @@ function showCreateTopicKeywordModal() {
   const s1 = scopePrimary();
   const s2 = scopeSecondary();
   const defaultScope = (topicLibScope === s2) ? s2 : s1;
+  const catOpts = ['待拍', '文字选题', 'AI教程', '商业案例', '思考判断', '直播切片'];
+  const defaultCat = catOpts.includes(topicLibScope) ? topicLibScope : '待拍';
   openModal(`
-    <div class="modal-head"><h3>新建选题关键词</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
+    <div class="modal-head"><h3>新建选题</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
     <div class="modal-field">
-      <span>关键词</span>
-      <input id="newTopicKwIn" maxlength="200" placeholder="多个用逗号或顿号分隔" autocomplete="off">
+      <span>选题标题 / 关键词</span>
+      <input id="newTopicKwIn" maxlength="200" placeholder="输入选题标题（多个可用逗号或顿号分隔）" autocomplete="off">
     </div>
-    <div class="modal-field">
-      <span>所属账号</span>
-      <select id="newTopicKwScope" class="sel-pill" style="width:100%">
-        <option value="${h(s1)}" ${defaultScope === s1 ? 'selected' : ''}>${h(s1)}</option>
-        <option value="${h(s2)}" ${defaultScope === s2 ? 'selected' : ''}>${h(s2)}</option>
-      </select>
+    <div class="wb-form-row2">
+      <div class="modal-field">
+        <span>选题分类</span>
+        <select id="newTopicCatSel" class="wb-select">
+          ${catOpts.map(c => `<option value="${h(c)}" ${c === defaultCat ? 'selected' : ''}>${h(c)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="modal-field">
+        <span>所属账号</span>
+        <select id="newTopicKwScope" class="wb-select">
+          <option value="${h(s1)}" ${defaultScope === s1 ? 'selected' : ''}>${h(s1)}</option>
+          <option value="${h(s2)}" ${defaultScope === s2 ? 'selected' : ''}>${h(s2)}</option>
+        </select>
+      </div>
     </div>
     <div class="modal-foot">
       <button class="btn" data-action="close-modal">取消</button>
@@ -3812,7 +4277,8 @@ function buildTopicLibData(backlogCtxs) {
   const list = backlogCtxs.filter(x => {
     const m = x.m0;
     const scopes = m ? itemScopes(m) : itemScopes(x.topic);
-    if (topicLibScope !== 'all' && !scopes.includes(topicLibScope)) return false;
+    const tCat = String(x.topic?.topic_category || '').trim();
+    if (topicLibScope !== 'all' && tCat !== topicLibScope && !scopes.includes(topicLibScope)) return false;
     if (!q) return true;
     const hay = [
       x.topic.title,
@@ -4027,13 +4493,21 @@ function renderTopicLibBody(backlogCtxs, mode = 'library') {
             <div class="tlib-kw-col-media">
               ${(() => {
                 const matItems = g.items.filter(x => x.m0?.id);
+                const coverSelfItems = g.items.filter(x => !x.m0?.id && x.topic?.first_frame_url);
                 const selfItems = g.items.filter(x => !x.m0?.id && (x.topic?.note || (x.topic?.title && _normTopicKw(x.topic.title) !== g.nk)));
+                const tCat = String(g.items[0]?.topic?.topic_category || '').trim();
+                const catCls = tCat === '待拍' ? 'green' : (tCat === '直播切片' ? 'amber' : 'blue');
                 if (!matItems.length && !selfItems.length) {
-                  return `<span class="tlib-kw-count-pill"><b>0</b> 条</span>`;
+                  const catBadge = `<span class="tag ${catCls} tlib-kw-self-badge">${h(tCat || '自创选题')}</span>`;
+                  if (!coverSelfItems.length) return catBadge;
+                  const covHtml = `<div class="tlib-kw-gallery">
+                    ${coverSelfItems.map(x => `<div class="tlib-kw-tile">${renderCoverBox(x.topic.first_frame_url, 'tlib-kw-cover', x.topic.title)}</div>`).join('')}
+                  </div>`;
+                  return `${catBadge}<div class="tlib-kw-media-stack">${covHtml}</div>`;
                 }
                 const countHtml = matItems.length
                   ? `<span class="tlib-kw-count-pill"><b>${matItems.length}</b> 条</span>`
-                  : `<span class="tag blue tlib-kw-self-badge">自创选题</span>`;
+                  : `<span class="tag ${catCls} tlib-kw-self-badge">${h(tCat || '自创选题')}</span>`;
                 const selfHtml = selfItems.length
                   ? `<div class="tlib-kw-self-list">
                       ${selfItems.map(x => {
@@ -4074,7 +4548,7 @@ function renderTopicLibBody(backlogCtxs, mode = 'library') {
             </div>
             <div class="tlib-kw-col-time" title="${h(g.latestTs && !Number.isNaN(new Date(g.latestTs).getTime()) ? new Date(g.latestTs).toLocaleString('zh-CN', { hour12: false }) : '')}">${h(fmtCheckTime(g.latestTs) || '—')}</div>
             <div class="tlib-kw-col-ops">
-              ${(!isUsed && g.nk !== '__none__') ? `<button type="button" class="btn btn-dark btn-sm" data-newep-pick-kw="${h(g.label)}">→ 建任务</button><button type="button" class="btn btn-sm del-btn" data-del-kw-group="${h(g.nk)}" title="删除关键词">删除</button>` : ''}
+              ${(!isUsed && g.nk !== '__none__') ? `<button type="button" class="btn btn-dark btn-sm" data-newep-pick-kw="${h(g.label)}">→ 建视频</button><button type="button" class="btn btn-sm" data-art-from-topic="${h(g.label)}">→ 写文章</button><button type="button" class="btn btn-sm del-btn" data-del-kw-group="${h(g.nk)}" title="删除关键词">删除</button>` : ''}
             </div>
           </div>
         </div>`;
@@ -4209,7 +4683,8 @@ function renderTopicLibBody(backlogCtxs, mode = 'library') {
                   <div class="tlib-ops-btns">
                     ${renderTopicKwPill(t)}
                     <div class="mt-actions is-stack">
-                      <button type="button" class="${x.matchedEp ? 'is-scheduled' : 'is-add'}" data-bind-schedule="${h(t.id)}">${x.matchedEp ? '改任务' : '→ 建任务'}</button>
+                      <button type="button" class="${x.matchedEp ? 'is-scheduled' : 'is-add'}" data-bind-schedule="${h(t.id)}">${x.matchedEp ? '改任务' : '→ 建视频'}</button>
+                      <button type="button" class="btn btn-sm" data-art-from-topic="${h(titleText)}">→ 写文章</button>
                       <button type="button" class="del-btn" data-topic-del="${h(t.id)}">移出</button>
                     </div>
                   </div>
@@ -4579,8 +5054,22 @@ function _roundLabel(r) {
     visual_core_7: '视觉与开头 7 项',
     minimal_5: '极简 5 项特征',
     growth_6: '高纯增长 6 项特征',
+    content_13_nn: '纯内容 13 项非负',
+    content_11_clean: '去冗余 11 项非负',
   };
   const subName = subMap[r?.subset] || r?.subset || '内容特征';
+  if (r?.prior_profile === 'v1_nn_adaptive_2stage') {
+    return `${subName} · 平台自适应+联动(λ=${r.lam})`;
+  }
+  if (r?.prior_profile === 'v1_nn_adaptive') {
+    return `${subName} · 平台自适应(λ=${r.lam})`;
+  }
+  if (r?.prior_profile === 'v1_nn_huber') {
+    return `${subName} · 抗离群 Huber(λ=${r.lam})`;
+  }
+  if (r?.prior_profile === 'v1_nn_ridge') {
+    return `${subName} · 标准化非负(λ=${r.lam})`;
+  }
   if (r?.prior_profile === 'v0_public_pretrained') {
     return `${subName} · 叠对标规律`;
   }
@@ -4595,13 +5084,53 @@ function _roundLabel(r) {
   return `${subName} · ${tier}`;
 }
 
-function predStatusTag(entry) {
+function _fmtShortSched(ts) {
+  const s = String(ts || '').trim();
+  const m = s.match(/(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2})/);
+  return m ? `${m[2]}-${m[3]} ${m[4]}` : s.slice(5, 16).replace('T', ' ');
+}
+
+function _fmtEpScheduleSummary(ep) {
+  const ps = ep?.platform_schedules;
+  if (ps && typeof ps === 'object' && Object.keys(ps).length) {
+    const names = { xhs: '红', dy: '抖', wx: '视', bili: 'B' };
+    const groups = new Map();
+    for (const [k, v] of Object.entries(ps)) {
+      const t = _fmtShortSched(v);
+      if (!t) continue;
+      if (!groups.has(t)) groups.set(t, []);
+      groups.get(t).push(names[k] || k);
+    }
+    if (groups.size === 1) {
+      const [[t, plats]] = [...groups.entries()];
+      return `定时 ${t}（${plats.join('/')}）`;
+    }
+    if (groups.size > 1) {
+      return '定时 ' + [...groups.entries()].map(([t, plats]) => `${plats.join('')}${t}`).join(' · ');
+    }
+  }
+  if (ep?.scheduled_publish_at) {
+    return `定时 ${_fmtShortSched(ep.scheduled_publish_at)}`;
+  }
+  return '';
+}
+
+function _isCompareEpisode(ep) {
+  if (!ep) return false;
+  if (ep.stage === 'published') return true;
+  if (ep.scheduled_publish_at) return true;
+  return Boolean(state?.prediction?.predictions?.[ep.video_id]?.predictions);
+}
+
+function predStatusTag(entry, ep = null) {
   if (!entry) return ['未预测', ''];
   const cmp = entry.comparison || {};
   const xhsM = cmp.xhs?.metrics?.views;
   if (!entry.calibrated) {
     if (cmp.xhs && !cmp.xhs.mature_72h) return [`刚发 ${Math.round(cmp.xhs.age_hours || 0)}h`, 'amber'];
+    if (cmp.dy && !cmp.dy.mature_72h) return [`刚发 ${Math.round(cmp.dy.age_hours || 0)}h`, 'amber'];
     if (cmp.wx && !cmp.wx.mature_72h) return [`刚发 ${Math.round(cmp.wx.age_hours || 0)}h`, 'amber'];
+    if (ep?.scheduled_publish_at) return [`定时 ${_fmtShortSched(ep.scheduled_publish_at)}`, 'purple'];
     return ['等 72h 数据', 'purple'];
   }
   const coreVals = [
@@ -4642,7 +5171,7 @@ function renderComparePredictionCard(ep) {
       </div>
     </aside>`;
   }
-  const [stLbl, stCls] = predStatusTag(entry);
+  const [stLbl, stCls] = predStatusTag(entry, ep);
   const p = entry.predictions;
   const c = entry.comparison || {};
   const rawVer = String(entry.model_version || predData.model?.version || 'v0');
@@ -4653,7 +5182,6 @@ function renderComparePredictionCard(ep) {
     { name: '小红书', cls: 'is-xhs', play: p.xhs?.views, like: p.xhs?.likes, fan: p.xhs?.fans, actP: c.xhs?.metrics?.views, actL: c.xhs?.metrics?.likes, actF: c.xhs?.metrics?.fans, mature: Boolean(c.xhs?.mature_72h), hasAct: Boolean(c.xhs) },
     { name: '抖音', cls: 'is-dy', play: p.dy?.plays, like: p.dy?.likes, fan: p.dy?.fans, actP: c.dy?.metrics?.plays, actL: c.dy?.metrics?.likes, actF: c.dy?.metrics?.fans, mature: Boolean(c.dy?.mature_72h), hasAct: Boolean(c.dy) },
     { name: '视频号', cls: 'is-wx', play: p.wx?.plays, like: p.wx?.likes, fan: p.wx?.fans, actP: c.wx?.metrics?.plays, actL: c.wx?.metrics?.likes, actF: c.wx?.metrics?.fans, mature: Boolean(c.wx?.mature_72h), hasAct: Boolean(c.wx) },
-    { name: 'B站', cls: 'is-bili', play: p.bili?.plays, like: p.bili?.likes, fan: null, actP: c.bili?.metrics?.plays, actL: c.bili?.metrics?.likes, actF: null, mature: Boolean(c.bili?.mature_72h), hasAct: Boolean(c.bili) },
   ];
   return `<aside class="cmp-pred-card">
     <div class="cmp-pred-head">
@@ -4709,15 +5237,15 @@ function showPredDetailModal(vid) {
   if (!entry) return toast('暂无预测记录');
   const p = entry.predictions || {};
   const c = entry.comparison || {};
+  const epObj = allEpisodes().find(x => x.video_id === vid) || null;
   const labels = predData.feature_labels || {};
-  const [stLbl, stCls] = predStatusTag(entry);
+  const [stLbl, stCls] = predStatusTag(entry, epObj);
   const verText = String(entry.model_version || '').replace('·LOO', ' 盲测');
 
   const platSpec = [
     ['xhs', '小红书', [['views', '播放数'], ['likes', '点赞数'], ['fans', '涨粉数']], [['favs', '收藏数'], ['ctr_pct', '封面点击%'], ['exit2s_pct', '2秒滑走%'], ['finish5s_pct', '5秒留存%'], ['inter_pct', '互动率%']]],
     ['dy', '抖音', [['plays', '播放数'], ['likes', '点赞数'], ['fans', '涨粉数']], [['exit2s_pct', '2秒滑走%'], ['finish5s_pct', '5秒留存%']]],
     ['wx', '视频号', [['plays', '播放数'], ['likes', '点赞数'], ['fans', '涨粉数']], [['spread_pct', '转发推荐%'], ['comp_pct', '完播率%']]],
-    ['bili', 'B站', [['plays', '播放数'], ['likes', '点赞数']], [['exit3s_pct', '3秒滑走%'], ['comp_pct', '完播率%']]],
   ];
 
   const renderCells = (pp, cm, cols, isCore) => cols.map(([k, lbl]) => {
@@ -4782,7 +5310,7 @@ function showPredModelModal() {
   const [wxG] = _rhoGrade(loo.wx?.spearman_rho, loo.wx?.n);
 
   const platRows = [
-    ['xhs', '小红书'], ['wx', '视频号'], ['dy', '抖音'], ['bili', 'B站'],
+    ['xhs', '小红书'], ['wx', '视频号'], ['dy', '抖音'],
   ].map(([k, name]) => {
     const l = loo[k] || {};
     const [gLbl, gCls] = _rhoGrade(l.spearman_rho, l.n);
@@ -4877,18 +5405,28 @@ function showPredModelModal() {
 function renderEpisodeCompare(subNav, ctxs) {
   const epNum = ep => Number(ep?.num) || Number(String(ep?.video_id || ep?.folder_name || '').match(/\d+/)?.[0]) || 0;
   const eps = [...allEpisodes()]
-    .filter(ep => ep.stage === 'published')
-    .sort((a, b) => epNum(b) - epNum(a) || String(b.date || '').localeCompare(String(a.date || '')));
+    .filter(ep => _isCompareEpisode(ep))
+    .sort((a, b) => {
+      const sa = a.stage === 'published' ? 1 : 0;
+      const sb = b.stage === 'published' ? 1 : 0;
+      if (sa !== sb) return sa - sb;
+      if (sa === 0) {
+        return String(a.scheduled_publish_at || '').localeCompare(String(b.scheduled_publish_at || '')) || epNum(a) - epNum(b);
+      }
+      return epNum(b) - epNum(a) || String(b.date || '').localeCompare(String(a.date || ''));
+    });
   if (!eps.length) {
-    return subNav + `<div class="card" style="text-align:center;padding:46px 20px;color:var(--muted)">暂无已发布作品可对照</div>`;
+    return subNav + `<div class="card" style="text-align:center;padding:46px 20px;color:var(--muted)">暂无已发布或已定时作品可对照</div>`;
   }
   const dashMap = new Map((state.dashboard?.videos || []).map(v => [v.id, v]));
-  const stageBadge = st => st === 'published' ? ['已发布', 'green'] : st === 'ready' ? ['待发布', 'blue'] : ['生产中', 'amber'];
+  const stageBadge = ep => ep.stage === 'published'
+    ? ['已发布', 'green']
+    : (ep.scheduled_publish_at ? ['定时待发', 'purple'] : (ep.stage === 'ready' ? ['待发布', 'blue'] : ['生产中', 'amber']));
 
   const profileMapsMemo = buildTokenizedProfileMaps();
   const rowsHtml = eps.map(ep => {
     const epKey = `${ep.stage}:${ep.folder_name}`;
-    const [stLbl, stCls] = stageBadge(ep.stage);
+    const [stLbl, stCls] = stageBadge(ep);
     const { items: benchList, regBench } = buildEpisodeCompareBenchmarks(ep, ctxs);
     const myCover = ep.cover_urls?.['3x4'] || ep.cover_url || '';
     const myTitle = ep.publish_title || ep.short_title || ep.folder_name;
@@ -4924,11 +5462,14 @@ function renderEpisodeCompare(subNav, ctxs) {
       : `<div class="cmp-card cmp-bm-card is-empty"><div><div style="font-weight:var(--fw-bold);color:var(--ink-2)">暂无对标</div>${regBench ? `<div class="card-note" style="margin-top:4px">${h(regBench)}</div>` : ''}</div></div>`;
 
     const vidHasData = Boolean(vidStat && (vidStat.xhs || vidStat.dy || vidStat.wx || vidStat.bili));
+    const schedSummary = ep.stage !== 'published' ? _fmtEpScheduleSummary(ep) : '';
     const myStatsHtml = vidHasData
       ? `<div class="cmp-meta"><span>红 ${compact(vidStat.xhs?.views)} · 抖 ${vidStat.dy ? compact(vidStat.dy.plays) : '—'} · 视 ${vidStat.wx ? compact(vidStat.wx.plays) : '—'}${vidStat.bili ? ` · B ${compact(vidStat.bili.plays)}` : ''}</span></div>`
-      : (ep.stage === 'published'
-          ? `<div class="cmp-meta"><span>${h(ep.publish_date || ep.date_str || '近期')} · 待采集</span></div>`
-          : (ep.publish_date || ep.date_str ? `<div class="cmp-meta"><span>日期 ${h(ep.publish_date || ep.date_str)}</span></div>` : ''));
+      : (schedSummary
+          ? `<div class="cmp-meta"><span>${h(schedSummary)}</span></div>`
+          : (ep.stage === 'published'
+              ? `<div class="cmp-meta"><span>${h(ep.publish_date || ep.date_str || '近期')} · 待采集</span></div>`
+              : (ep.publish_date || ep.date_str ? `<div class="cmp-meta"><span>日期 ${h(ep.publish_date || ep.date_str)}</span></div>` : '')));
 
     const canDelete = Boolean(ep.can_delete ?? (ep.stage === 'producing' && !ep.scheduled_publish_at && !ep.prefill_at && !ep.assets?.video && !ep.assets?.cover && !ep.assets?.has_footage && !ep.assets?.has_plan && !ep.assets?.has_bench));
     const myCardHtml = `<article class="cmp-card cmp-my-card">
@@ -4977,8 +5518,9 @@ function _buildUnifiedUsedCtxs(ctxs) {
       keywords: [],
       references: [],
       origin: 'direct_episode',
+      topic_category: ep.template || '',
       account_scope: scopePrimary(),
-      created_at: ep.date || '',
+      created_at: ep.publish_date || ep.date || '',
     };
     direct.push({
       topic: t,
@@ -5013,8 +5555,8 @@ function renderTopics() {
   })();
   const allEps = allEpisodes();
 
-  const pubEpsCnt = allEps.filter(ep => ep.stage === 'published').length;
-  const prepEps = activeEpisodes();
+  const pubEpsCnt = allEps.filter(ep => _isCompareEpisode(ep)).length;
+  const prepEps = (state?.pipeline?.producing || []).filter(ep => !ep.scheduled_publish_at);
   const subNav = `<div class="bench-head">
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <div class="sub-tabs">
@@ -5053,6 +5595,30 @@ function renderTopics() {
     const usedSelfCnt = topicSub === 'used' ? usedCtxs.filter(x => !x.m0?.id).length : 0;
     const libraryMats = targetCtxs.map(x => x.m0 || { account_scope: x.topic.account_scope || scopePrimary(), account_scopes: x.topic.account_scopes });
     const showLibControls = topicSub === 'library';
+    const topicCatTabsHtml = (() => {
+      const counts = new Map();
+      targetCtxs.forEach(x => {
+        const c = String(x.topic?.topic_category || '').trim();
+        if (c) counts.set(c, (counts.get(c) || 0) + 1);
+      });
+      if (!counts.size) {
+        const validScopes = new Set(['all', ...activeScopes()]);
+        if (!validScopes.has(topicLibScope)) topicLibScope = 'all';
+        return renderScopeTabs(libraryMats, topicLibScope, 'data-tlscope');
+      }
+      if (topicLibScope !== 'all' && !counts.has(topicLibScope)) {
+        topicLibScope = 'all';
+      }
+      const order = ['待拍', '文字选题', '直播切片', 'AI教程', '真人口播', '商业案例', '思考判断'];
+      const cats = [...counts.keys()].sort((a, b) => {
+        const ia = order.indexOf(a), ib = order.indexOf(b);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || (counts.get(b) - counts.get(a));
+      });
+      return `<div class="view-toggle scope-tabs-pill" role="tablist" aria-label="选题分类">
+        <button type="button" class="${topicLibScope === 'all' ? 'active' : ''}" data-tlscope="all">全部<span class="num">${targetCtxs.length}</span></button>
+        ${cats.map(c => `<button type="button" class="${topicLibScope === c ? 'active' : ''}" data-tlscope="${h(c)}">${h(c)}<span class="num">${counts.get(c)}</span></button>`).join('')}
+      </div>`;
+    })();
     const toolbar = `<div class="radar-bar">
       <div class="radar-controls">
         ${topicSub === 'library' ? `<div class="view-toggle">
@@ -5060,7 +5626,7 @@ function renderTopics() {
           <button type="button" class="${isPoolMat ? 'active' : ''}" data-pool-mode="library">按素材（${libraryCtxs.length}）</button>
         </div>` : ''}
         ${renderSearchPill('topicLibSearch', '搜编号、标题、作者或关键词', topicLibQuery)}
-        ${renderScopeTabs(libraryMats, topicLibScope, 'data-tlscope')}
+        ${topicCatTabsHtml}
         ${isPoolMat ? `<select id="topicLibSortSel" class="sel-pill">
           <option value="smart_multi" ${topicLibSort === 'smart_multi' ? 'selected' : ''}>综合排序</option>
           <option value="created_desc" ${topicLibSort === 'created_desc' ? 'selected' : ''}>按加入时间</option>
@@ -5818,7 +6384,6 @@ function renderLabBenchmarkTable(cur, bmScope) {
     { id: 'xhs', name: '小红书', cls: 'is-p-xhs' },
     { id: 'dy', name: '抖音', cls: 'is-p-dy' },
     { id: 'wx', name: '视频号', cls: 'is-p-wx' },
-    { id: 'bili', name: 'B站', cls: 'is-p-bili' },
   ];
 
   const rows = [
@@ -5834,7 +6399,7 @@ function renderLabBenchmarkTable(cur, bmScope) {
     { label: '转发 / 分享', unit: 'cnt', avgUnit: 'avg_cnt', cells: {
       xhs: { key: 'shares', val: xr.shares }, dy: { key: 'shares', val: dr.shares }, wx: { key: 'forwards', val: wr.forwards }, bili: { key: 'shares', val: br.shares }
     }},
-    { label: '涨粉', sub: '抖/B为净涨粉', unit: 'cnt', avgUnit: 'avg_cnt', cells: {
+    { label: '涨粉', sub: '抖音为净涨粉', unit: 'cnt', avgUnit: 'avg_cnt', cells: {
       xhs: { key: 'rise_fans', val: xr.rise_fans }, dy: { key: 'net_fans', val: dr.net_fans }, wx: { key: 'follows', val: wr.follows }, bili: { key: 'net_fans', val: br.net_fans }
     }},
     { label: '完播率', unit: '%', cells: {
@@ -5846,10 +6411,10 @@ function renderLabBenchmarkTable(cur, bmScope) {
     { label: '收藏', sub: '部分平台共有', sep: true, unit: 'cnt', avgUnit: 'avg_cnt', cells: {
       xhs: { key: 'favs', val: xr.favs }, dy: { key: 'favs', val: dr.favs }, wx: null, bili: { key: 'favs', val: br.favs }
     }},
-    { label: '开头退出率', sub: '红/抖2s · B3s', unit: '%', lower: true, cells: {
+    { label: '开头退出率', sub: '小红书/抖音 2s 退出', unit: '%', lower: true, cells: {
       xhs: { key: 'exit2s_pct', val: xr.exit2s_pct }, dy: { key: 'exit2s_pct', val: dr.exit2s_pct }, wx: null, bili: { key: 'exit3s_pct', val: br.exit3s_pct }
     }},
-    { label: '封面点击率', sub: '红/B共有', unit: '%', cells: {
+    { label: '封面点击率', sub: '小红书双列入口', unit: '%', cells: {
       xhs: { key: 'ctr_pct', val: xr.ctr_pct, med: xr.ctr_median }, dy: null, wx: null, bili: { key: 'ctr_pct', val: br.ctr_pct }
     }},
   ];
@@ -6219,22 +6784,315 @@ function renderLabPlatBili(cur, missInfo) {
   </div>`;
 }
 
+function renderLabOverviewBoard(videos, curId) {
+  const days = labRange === '7d' ? 7 : (labRange === '30d' ? 30 : 0);
+  const nowMs = Date.now();
+  const inTimeWindow = dStr => {
+    if (!days) return true;
+    const s = String(dStr || '').slice(0, 10);
+    if (!s) return true;
+    const ts = Date.parse(`${s}T00:00:00+08:00`);
+    if (!Number.isFinite(ts)) return true;
+    return (nowMs - ts) <= (days + 1) * 86400000;
+  };
+
+  const social = state.dashboard?.social_platforms || {};
+  const accSum = state.dashboard?.account_summary || {};
+  const ph = state.dashboard?.platform_health || {};
+  const isTextPlat = labBoardPlat === 'gzh' || labBoardPlat === 'x';
+
+  // Normalize rows according to selected platform view (actually switches KPI + chart + table!)
+  let rows = [];
+  if (isTextPlat) {
+    const pData = social[labBoardPlat] || {};
+    const rawItems = (pData.items || []).filter(it => inTimeWindow(it.publish_date));
+    rows = rawItems.map(it => ({
+      isSocial: true,
+      id: it.id,
+      title: it.title || '未命名',
+      publish_date: it.publish_date || '',
+      cover_url: it.cover_url || '',
+      url: it.url || '',
+      sub: it.source || (labBoardPlat === 'gzh' ? '公众号' : 'Twitter'),
+      views: Number(it.views || 0),
+      viewsKnown: it.views != null,
+      likes: Number(it.likes || 0),
+      favs: Number(it.favs || 0),
+      comments: Number(it.comments || 0),
+      shares: Number(it.shares || 0),
+      fans: Number(it.net_fans || 0),
+      ctr: null,
+      statusCls: 'blue',
+      statusLabel: labBoardPlat === 'gzh' ? '公众号' : 'Twitter',
+    }));
+  } else {
+    const platMatchedVids = videos.filter(v => {
+      if (!inTimeWindow(v.publish_date)) return false;
+      if (labBoardPlat === 'dy') return Boolean(v.dy);
+      if (labBoardPlat === 'xhs') return Boolean(v.xhs);
+      if (labBoardPlat === 'wx') return Boolean(v.wx);
+      return true;
+    });
+    const catNameOf = v => String(v.template || v.topic_category || '未分类').trim() || '未分类';
+    const filteredVids = labCat === 'all' ? platMatchedVids : platMatchedVids.filter(v => catNameOf(v) === labCat);
+    rows = filteredVids.map(v => {
+      const xr = v.xhs || {}, dr = v.dy || {}, wr = v.wx || {};
+      const xV = Number(xr.views || 0), dV = Number(dr.plays || 0), wV = Number(wr.plays || 0);
+      let views = xV + dV + wV;
+      let likes = Number(xr.likes || 0) + Number(dr.likes || 0) + Number(wr.likes || 0);
+      let favs = Number(xr.favs || 0) + Number(dr.favs || 0);
+      let fans = Number(xr.rise_fans || 0) + Number(dr.net_fans || 0) + Number(wr.follows || 0);
+      if (labBoardPlat === 'dy') {
+        views = dV; likes = Number(dr.likes || 0); favs = Number(dr.favs || 0); fans = Number(dr.net_fans || 0);
+      } else if (labBoardPlat === 'xhs') {
+        views = xV; likes = Number(xr.likes || 0); favs = Number(xr.favs || 0); fans = Number(xr.rise_fans || 0);
+      } else if (labBoardPlat === 'wx') {
+        views = wV; likes = Number(wr.likes || 0); favs = 0; fans = Number(wr.follows || 0);
+      }
+      const dInter = dV > 0 ? ((Number(dr.likes || 0) + Number(dr.favs || 0) + Number(dr.comments || 0) + Number(dr.shares || 0)) * 100 / dV) : null;
+      const wSpread = wr.social_spread_rate_pct != null ? Number(wr.social_spread_rate_pct) : null;
+      const allInter = (xV + dV + wV) > 0 ? ((Number(xr.likes || 0) + Number(xr.favs || 0) + Number(dr.likes || 0) + Number(dr.favs || 0) + Number(dr.comments || 0) + Number(dr.shares || 0) + Number(wr.likes || 0) + Number(wr.forwards || 0)) * 100 / (xV + dV + wV)) : null;
+      const vd = v.diagnosis || {};
+      const vCls = vd.score_status === 'win' ? 'green' : vd.score_status === 'risk' ? 'red' : vd.score_status === 'weak' ? 'amber' : 'blue';
+      return {
+        isSocial: false,
+        v,
+        id: v.id,
+        title: v.title || '',
+        publish_date: v.publish_date || '',
+        cover_url: v.cover_url || '',
+        sub: `${v.id} · ${v.template || '—'}`,
+        xV, dV, wV,
+        views,
+        viewsKnown: true,
+        likes, favs, fans,
+        ctr: xr.ctr_pct,
+        dyInter: dInter != null ? Number(dInter.toFixed(2)) : null,
+        wxSpread: wSpread != null ? Number(wSpread.toFixed(2)) : null,
+        allInter: allInter != null ? Number(allInter.toFixed(2)) : null,
+        statusCls: vCls,
+        statusLabel: vd.score_label || '已入库',
+      };
+    });
+  }
+
+  const sumPlays = rows.reduce((a, r) => a + r.views, 0);
+  const sumDy = rows.reduce((a, r) => a + (r.dV || 0), 0);
+  const sumXhs = rows.reduce((a, r) => a + (r.xV || 0), 0);
+  const sumWx = rows.reduce((a, r) => a + (r.wV || 0), 0);
+  const sumLikes = rows.reduce((a, r) => a + r.likes, 0);
+  const sumFavs = rows.reduce((a, r) => a + r.favs, 0);
+  const sumFans = rows.reduce((a, r) => a + r.fans, 0);
+  const ctrs = rows.map(r => r.ctr).filter(c => typeof c === 'number' && c > 0);
+  const avgCtr = ctrs.length ? (ctrs.reduce((a, b) => a + b, 0) / ctrs.length) : null;
+  const dyInters = rows.map(r => r.dyInter).filter(c => typeof c === 'number');
+  const avgDyInter = dyInters.length ? (dyInters.reduce((a, b) => a + b, 0) / dyInters.length) : null;
+  const wxSpreads = rows.map(r => r.wxSpread).filter(c => typeof c === 'number');
+  const avgWxSpread = wxSpreads.length ? (wxSpreads.reduce((a, b) => a + b, 0) / wxSpreads.length) : null;
+  const allInterRate = sumPlays > 0 ? ((sumLikes + sumFavs) * 100 / sumPlays) : null;
+  const saveLike = sumLikes > 0 ? (sumFavs / sumLikes) : null;
+  const fansPer1k = sumPlays > 0 ? (sumFans * 1000 / sumPlays) : null;
+
+  const vidNum = id => Number(String(id || '').replace(/\D+/g, '')) || 0;
+  const chrono = [...rows].sort((a, b) => String(a.publish_date).localeCompare(String(b.publish_date)) || (vidNum(a.id) - vidNum(b.id)));
+  const maxPlay = Math.max(1, ...chrono.map(r => r.views || r.likes || 0));
+
+  const sorted = [...rows].sort((a, b) => {
+    if (labSort === 'views') return b.views - a.views || (b.likes - a.likes);
+    if (labSort === 'fans') return b.fans - a.fans || (b.views - a.views);
+    if (labSort === 'interact') return (b.likes + b.favs) - (a.likes + a.favs);
+    return String(b.publish_date).localeCompare(String(a.publish_date)) || (vidNum(b.id) - vidNum(a.id));
+  });
+
+  const rangeTitle = labRange === 'all' ? '全部' : (labRange === '30d' ? '近 30 天' : '近 7 天');
+  const platLabels = { all: '全平台', dy: '抖音', xhs: '小红书', wx: '视频号', gzh: '公众号', x: 'Twitter' };
+  const platTitle = platLabels[labBoardPlat] || '全平台';
+  const playLabel = labBoardPlat === 'gzh' ? '总阅读' : (labBoardPlat === 'xhs' ? '小红书总观看' : (labBoardPlat === 'dy' ? '抖音总播放' : (labBoardPlat === 'x' ? (sumPlays > 0 ? 'Twitter 总曝光' : 'Twitter 总互动') : '全端总播放')));
+  const playSub = labBoardPlat === 'all'
+    ? `抖 ${compact(sumDy)} · 红 ${compact(sumXhs)}${sumWx ? ` · 视 ${compact(sumWx)}` : ''}`
+    : (labBoardPlat === 'gzh'
+      ? `账号总粉 ${fmtNum(accSum.gzh?.fans || 0)} · 累计 ${accSum.gzh?.total_posts || rows.length} 篇`
+      : (labBoardPlat === 'x'
+        ? `账号总粉 ${fmtNum(accSum.x?.fans || 0)} · 累计 ${accSum.x?.total_posts || rows.length} 帖`
+        : `${platTitle}粉丝 ${fmtNum(accSum[labBoardPlat]?.fans || 0)}`));
+
+  let kpi5Title = '全端赞藏率';
+  let kpi5Val = allInterRate != null ? allInterRate.toFixed(2) + '%' : '—';
+  let kpi5Sub = avgCtr != null ? `小红书封面点击率 ${avgCtr.toFixed(1)}%` : `${rows.length} 条统计`;
+  let platCol5Head = '封面点击率';
+  if (labBoardPlat === 'xhs') {
+    kpi5Title = '小红书封面点击率';
+    kpi5Val = avgCtr != null ? avgCtr.toFixed(1) + '%' : '—';
+    kpi5Sub = `双列入口 · ${ctrs.length} 条有效`;
+    platCol5Head = '封面点击率';
+  } else if (labBoardPlat === 'dy') {
+    kpi5Title = '抖音均互动率';
+    kpi5Val = avgDyInter != null ? avgDyInter.toFixed(2) + '%' : '—';
+    kpi5Sub = `单列自动播无点击率 · ${dyInters.length} 条`;
+    platCol5Head = '互动率';
+  } else if (labBoardPlat === 'wx') {
+    kpi5Title = '视频号社交扩散率';
+    kpi5Val = avgWxSpread != null ? avgWxSpread.toFixed(2) + '%' : '—';
+    kpi5Sub = `(转发+小红心)/播 · ${wxSpreads.length} 条`;
+    platCol5Head = '扩散率';
+  } else if (labBoardPlat === 'gzh') {
+    kpi5Title = '公众号粉丝';
+    kpi5Val = fmtNum(accSum.gzh?.fans || 0);
+    kpi5Sub = `30日净增 ${fmtSigned(accSum.gzh?.delta_30d || 0)} · 7日 ${fmtSigned(accSum.gzh?.delta_7d || 0)}`;
+  } else if (labBoardPlat === 'x') {
+    kpi5Title = 'Twitter 粉丝';
+    kpi5Val = fmtNum(accSum.x?.fans || 0);
+    kpi5Sub = '@sodaxai888';
+  }
+
+  const wxWarnHtml = (labBoardPlat === 'wx' && ph.wx?.status === 'auth_expired' && !rows.length)
+    ? `<div class="lab-board-empty">视频号助手当前登录已过期，暂未采回作品数据；在 ego-browser 扫码登录后点顶部「采集数据」即可自动补齐。</div>`
+    : '';
+
+  const catBarHtml = (() => {
+    if (isTextPlat) return '';
+    const baseVids = videos.filter(v => {
+      if (!inTimeWindow(v.publish_date)) return false;
+      if (labBoardPlat === 'dy') return Boolean(v.dy);
+      if (labBoardPlat === 'xhs') return Boolean(v.xhs);
+      if (labBoardPlat === 'wx') return Boolean(v.wx);
+      return true;
+    });
+    const counts = new Map();
+    baseVids.forEach(v => {
+      const c = String(v.template || v.topic_category || '未分类').trim() || '未分类';
+      counts.set(c, (counts.get(c) || 0) + 1);
+    });
+    const order = ['真人口播', '直播切片', 'AI教程'];
+    const cats = [...counts.keys()].sort((a, b) => {
+      const ia = order.indexOf(a), ib = order.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || (counts.get(b) - counts.get(a));
+    });
+    if (cats.length <= 1) return '';
+    return `<div class="lab-seg" aria-label="内容分类">
+      <button type="button" class="${labCat === 'all' ? 'active' : ''}" data-lab-cat="all">全部分类 (${baseVids.length})</button>
+      ${cats.map(c => `<button type="button" class="${labCat === c ? 'active' : ''}" data-lab-cat="${h(c)}">${h(c)} (${counts.get(c)})</button>`).join('')}
+    </div>`;
+  })();
+
+  return `<div class="card lab-board-card">
+    <div class="card-head" style="flex-wrap:wrap;gap:10px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <h3 class="card-title">作品数据看板 · ${platTitle}${!isTextPlat && labCat !== 'all' ? ` · ${h(labCat)}` : ''} · ${rangeTitle}</h3>
+        <span class="tag blue">${rows.length} 条</span>
+      </div>
+      <div class="lab-board-controls">
+        ${catBarHtml}
+        <div class="lab-seg" aria-label="时间范围">
+          <button type="button" class="${labRange === 'all' ? 'active' : ''}" data-lab-range="all">全部</button>
+          <button type="button" class="${labRange === '30d' ? 'active' : ''}" data-lab-range="30d">近 30 天</button>
+          <button type="button" class="${labRange === '7d' ? 'active' : ''}" data-lab-range="7d">近 7 天</button>
+        </div>
+        <div class="lab-seg" aria-label="平台视角">
+          ${['all', 'dy', 'xhs', 'wx', 'gzh', 'x'].map(pk => `<button type="button" class="${labBoardPlat === pk ? 'active' : ''}" data-lab-board-plat="${pk}">${platLabels[pk]}</button>`).join('')}
+        </div>
+        <div class="lab-seg" aria-label="排序方式">
+          <button type="button" class="${labSort === 'date' ? 'active' : ''}" data-lab-sort="date">按时间</button>
+          <button type="button" class="${labSort === 'views' ? 'active' : ''}" data-lab-sort="views">按播放</button>
+          <button type="button" class="${labSort === 'fans' ? 'active' : ''}" data-lab-sort="fans">按涨粉</button>
+          <button type="button" class="${labSort === 'interact' ? 'active' : ''}" data-lab-sort="interact">按赞藏</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="lab-board-kpis">
+      <div class="lab-board-kpi"><span>${playLabel}</span><b class="num">${labBoardPlat === 'x' && sumPlays === 0 ? fmtNum(sumLikes + rows.reduce((a, r) => a + r.comments, 0)) : fmtNum(sumPlays)}</b><em>${playSub}</em></div>
+      <div class="lab-board-kpi"><span>总点赞</span><b class="num">${fmtNum(sumLikes)}</b><em>均 ${rows.length ? fmtNum(Math.round(sumLikes / rows.length)) : '—'}/条</em></div>
+      <div class="lab-board-kpi"><span>总收藏</span><b class="num">${fmtNum(sumFavs)}</b><em>藏赞比 ${saveLike != null ? saveLike.toFixed(2) : '—'}</em></div>
+      <div class="lab-board-kpi"><span>作品归因涨粉</span><b class="num">${fmtNum(sumFans)}</b><em>千播涨粉 ${fansPer1k != null ? fansPer1k.toFixed(1) : '—'}</em></div>
+      <div class="lab-board-kpi"><span>${kpi5Title}</span><b class="num">${kpi5Val}</b><em>${kpi5Sub}</em></div>
+      <div class="lab-board-kpi"><span>篇均表现</span><b class="num">${rows.length && sumPlays > 0 ? fmtNum(Math.round(sumPlays / rows.length)) : '—'}</b><em>单条最高 ${sumPlays > 0 ? compact(maxPlay) : '—'}</em></div>
+    </div>
+
+    ${wxWarnHtml}
+
+    ${chrono.length && !wxWarnHtml ? `<div class="lab-board-bars" aria-label="周期作品播放分布">
+      ${chrono.map(r => {
+        const val = r.views || r.likes || 0;
+        const pctH = Math.max(8, Math.round(Math.sqrt(val / maxPlay) * 100));
+        const active = !r.isSocial && r.id === curId ? 'is-active' : '';
+        return `<button type="button" class="lab-bar-col ${active}" ${r.isSocial ? '' : `data-diag="${h(r.id)}"`} title="${h(r.publish_date)} ${h(r.title)}｜${platTitle} ${fmtNum(val)}">
+          <span class="lab-bar-val num">${compact(val)}</span>
+          <span class="lab-bar-track"><i style="height:${pctH}%"></i></span>
+          <span class="lab-bar-lbl">${h(shortDate(r.publish_date) || r.id)}</span>
+        </button>`;
+      }).join('')}
+    </div>` : ''}
+
+    ${sorted.length ? `<div class="lab-board-tbl-wrap">
+      <table class="lab-board-tbl">
+        <thead>
+          <tr>
+            <th>作品</th>
+            <th>日期</th>
+            ${isTextPlat
+              ? `<th class="num-col">${labBoardPlat === 'gzh' ? '阅读' : '查看'}</th><th class="num-col">点赞</th><th class="num-col">${labBoardPlat === 'gzh' ? '收藏' : '回复'}</th><th class="num-col">涨粉</th>`
+              : (labBoardPlat === 'all'
+                ? `<th class="num-col">全端播放</th><th class="num-col">抖音</th><th class="num-col">小红书</th><th class="num-col">视频号</th><th class="num-col">赞 / 藏</th><th class="num-col">涨粉</th>`
+                : `<th class="num-col">${platTitle}播放</th><th class="num-col">${platCol5Head}</th><th class="num-col">赞 / 藏</th><th class="num-col">涨粉</th>`)}
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${sorted.map(r => `<tr class="${!r.isSocial && r.id === curId ? 'is-active' : ''}" ${r.isSocial ? '' : `data-diag="${h(r.id)}"`}>
+              <td>
+                <div class="lab-tbl-work">
+                  ${r.cover_url ? `<img src="${h(r.cover_url)}" alt="">` : '<span class="lab-tbl-cov-empty"></span>'}
+                  <div style="min-width:0">
+                    <div class="lab-tbl-title">${r.url ? `<a href="${h(r.url)}" target="_blank" rel="noopener">${h(r.title)}</a>` : h(r.title)}</div>
+                    <div class="lab-tbl-sub">${h(r.sub)}</div>
+                  </div>
+                </div>
+              </td>
+              <td class="num">${h(shortDate(r.publish_date) || '—')}</td>
+              ${isTextPlat
+                ? `<td class="num-col num"><b>${r.viewsKnown && r.views > 0 ? fmtNum(r.views) : '—'}</b></td>
+                   <td class="num-col num">${fmtNum(r.likes)}</td>
+                   <td class="num-col num">${labBoardPlat === 'gzh' ? fmtNum(r.favs) : fmtNum(r.comments)}</td>
+                   <td class="num-col num">${r.fans ? '+' + fmtNum(r.fans) : '—'}</td>`
+                : (labBoardPlat === 'all'
+                  ? `<td class="num-col num"><b>${fmtNum(r.views)}</b></td>
+                     <td class="num-col num">${r.v?.dy ? fmtNum(r.dV) : '—'}</td>
+                     <td class="num-col num">${r.v?.xhs ? fmtNum(r.xV) : '—'}</td>
+                     <td class="num-col num">${r.v?.wx ? fmtNum(r.wV) : '—'}</td>
+                     <td class="num-col num">${fmtNum(r.likes)} / ${fmtNum(r.favs)}</td>
+                     <td class="num-col num">${r.fans ? '+' + fmtNum(r.fans) : '0'}</td>`
+                  : `<td class="num-col num"><b>${fmtNum(r.views)}</b></td>
+                     <td class="num-col num">${labBoardPlat === 'xhs' ? (r.ctr != null ? r.ctr + '%' : '—') : (labBoardPlat === 'dy' ? (r.dyInter != null ? r.dyInter + '%' : '—') : (r.wxSpread != null ? r.wxSpread + '%' : '—'))}</td>
+                     <td class="num-col num">${fmtNum(r.likes)} / ${fmtNum(r.favs)}</td>
+                     <td class="num-col num">${r.fans ? '+' + fmtNum(r.fans) : '0'}</td>`)}
+              <td><span class="tag tag-xs ${r.statusCls}">${h(r.statusLabel)}</span></td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>` : ''}
+  </div>`;
+}
+
 function renderLab() {
   const videos = state.dashboard?.videos || [];
   const bm = state.dashboard?.benchmarks || {};
-  const cur = videos.find(v => v.id === activeDiagVid) || videos[0];
+  const catOf = v => String(v.template || v.topic_category || '未分类').trim() || '未分类';
+  const navVideos = (labCat && labCat !== 'all') ? videos.filter(v => catOf(v) === labCat) : videos;
+  const activePool = navVideos.length ? navVideos : videos;
+  const cur = activePool.find(v => v.id === activeDiagVid) || activePool[0];
   if (!cur) return '<div class="card">暂无已发布作品数据。</div>';
 
-  const xr = cur.xhs || {}, wr = cur.wx || {}, dr = cur.dy || {}, br = cur.bili || {};
+  const xr = cur.xhs || {}, wr = cur.wx || {}, dr = cur.dy || {};
   const diag = cur.diagnosis || { score_status: 'pending', score_label: '待采', summary_line: '', good: [], issues: [], next_actions: [] };
   const d5 = xr.trend?.deltas?.['5']?.delta;
-  const totalViews = (xr.views || 0) + (dr.plays || 0) + (wr.plays || 0) + (br.plays || 0);
+  const totalViews = (xr.views || 0) + (dr.plays || 0) + (wr.plays || 0);
   const ph = state.dashboard?.platform_health || {};
   const isPub = pk => Boolean((cur.published_platforms || []).includes(pk) || cur.platform_ids?.[pk]);
   const missLbl = (pk, unpubTxt) => {
-    if (!isPub(pk)) return { head: '未发', sub: unpubTxt };
     const st = ph[pk] || {};
     if (st.status === 'auth_expired') return { head: '登录过期', sub: '需重新登录后补采' };
+    if (!isPub(pk)) return { head: '未发', sub: unpubTxt };
     if (st.status && st.status !== 'ok') return { head: '采集失败', sub: '本次采集异常待补采' };
     return { head: '待同步', sub: '已发布待下次采集' };
   };
@@ -6244,35 +7102,36 @@ function renderLab() {
     ? bm.by_template[tplKey]
     : (labBase === 'active' && bm.active ? bm.active : (bm.all || {}));
   const scoreCls = diag.score_status === 'win' ? 'green' : diag.score_status === 'risk' ? 'red' : diag.score_status === 'weak' ? 'amber' : 'blue';
-  const curHasData = Boolean(cur.xhs || cur.dy || cur.wx || cur.bili);
+  const curHasData = Boolean(cur.xhs || cur.dy || cur.wx);
 
   const platTabHtml = [
     { id: 'xhs', label: '小红书', cnt: xr.views },
     { id: 'dy', label: '抖音', cnt: dr.plays },
     { id: 'wx', label: '视频号', cnt: wr.plays },
-    { id: 'bili', label: 'B站', cnt: br.plays },
   ].map(p => `<button type="button" class="${labPlat === p.id ? 'active' : ''}" data-lab-plat="${p.id}">
-    ${platLogo(p.id, 'plat-logo-sm')}<span>${p.label}</span><span class="lab-plat-cnt">${p.cnt != null ? compact(p.cnt) : (isPub(p.id) ? '待采' : '未发')}</span>
+    ${platLogo(p.id, 'plat-logo-sm')}<span>${p.label}</span><span class="lab-plat-cnt">${p.cnt != null ? compact(p.cnt) : (ph[p.id]?.status === 'auth_expired' ? '待登录' : (isPub(p.id) ? '待采' : '未发'))}</span>
   </button>`).join('');
 
   const platDetailHtml = labPlat === 'xhs' ? renderLabPlatXhs(cur, missLbl('xhs', '本期未发小红书'))
-    : labPlat === 'dy' ? renderLabPlatDy(cur, missLbl('dy', '静态字卡不发抖音'))
-    : labPlat === 'wx' ? renderLabPlatWx(cur, missLbl('wx', '本期未发视频号'))
-    : renderLabPlatBili(cur, missLbl('bili', '视频6起跟发B站'));
+    : labPlat === 'dy' ? renderLabPlatDy(cur, missLbl('dy', '本期未发抖音'))
+    : renderLabPlatWx(cur, missLbl('wx', '本期未发视频号'));
 
-  return `<div class="lab-grid">
+  if (labBoardPlat === 'gzh' || labBoardPlat === 'x') {
+    return `${renderLabOverviewBoard(videos, cur.id)}`;
+  }
+  return `${renderLabOverviewBoard(videos, cur.id)}<div class="lab-grid">
     <aside class="vid-nav">
-      ${videos.map(v => {
+      ${activePool.map(v => {
         const vd = v.diagnosis || {};
-        const vHasData = Boolean(v.xhs || v.dy || v.wx || v.bili);
+        const vHasData = Boolean(v.xhs || v.dy || v.wx);
         const vCls = !vHasData ? 'amber' : (vd.score_status === 'win' ? 'green' : vd.score_status === 'risk' ? 'red' : vd.score_status === 'weak' ? 'amber' : 'blue');
         const vTag = !vHasData ? '待采' : (vd.score_label || '持平');
         return `<button class="vid-nav-btn ${v.id === cur.id ? 'active' : ''}" data-diag="${h(v.id)}">
           ${v.cover_url ? `<img src="${h(v.cover_url)}" alt="">` : '<div style="width:40px;height:53px;border-radius:8px;background:#e5e7eb;flex-shrink:0"></div>'}
           <div style="flex:1;min-width:0">
-            <div style="display:flex;align-items:center;gap:5px"><b class="vn-id">${h(v.id)}</b><span class="tag tag-xs ${vCls}">${h(vTag)}</span>${v.stat_frozen ? '<span class="tag tag-xs">冻结</span>' : ''}</div>
+            <div style="display:flex;align-items:center;gap:5px"><b class="vn-id">${h(v.id)}</b><span class="tag tag-xs ${vCls}">${h(vTag)}</span>${v.stat_frozen ? '<span class="tag tag-xs">归档</span>' : ''}</div>
             <div class="vn-title">${h(v.title)}</div>
-            <div class="vn-sub">${vHasData ? `红 ${compact(v.xhs?.views)} · 抖 ${v.dy ? compact(v.dy.plays) : '—'} · 视 ${compact(v.wx?.plays)} · B ${v.bili ? compact(v.bili.plays) : '—'}` : `${h(shortDate(v.publish_date) || '近期')} · 待采集`}</div>
+            <div class="vn-sub">${vHasData ? `抖 ${v.dy ? compact(v.dy.plays) : '—'} · 红 ${compact(v.xhs?.views)} · 视 ${compact(v.wx?.plays)}` : `${h(shortDate(v.publish_date) || '近期')} · 待采集`}</div>
           </div>
         </button>`;
       }).join('')}
@@ -6321,7 +7180,7 @@ function renderLab() {
 
       <div class="card">
         <div class="card-head" style="flex-wrap:wrap">
-          <h3 class="card-title">四端共有指标对比（当期 vs 往期均值）</h3>
+          <h3 class="card-title">三端共有指标对比（当期 vs 往期均值）</h3>
           <div class="lab-seg">
             <button type="button" class="${labBase === 'all' ? 'active' : ''}" data-lab-base="all">全部已发 (${bm.all?.count ?? 0})</button>
             ${tplKey && bm.by_template?.[tplKey] ? `<button type="button" class="${labBase === 'tpl' ? 'active' : ''}" data-lab-base="tpl">同形态 ${h(tplKey)} (${bm.by_template[tplKey].count})</button>` : ''}
@@ -6457,7 +7316,7 @@ function showConfirm({ title = '请确认', message = '', confirmText = '确定'
 }
 
 function showCollectModal(collectedAt = '') {
-  const keys = ['xhs', 'dy', 'wx', 'bili'];
+  const keys = ['xhs', 'dy', 'wx'];
   const selected = new Set(keys);
   const ph = state?.dashboard?.platform_health || {};
   const statusTag = (k) => {
@@ -6474,7 +7333,7 @@ function showCollectModal(collectedAt = '') {
     <div class="confirm-msg">${collectedAt ? `默认全端执行，也可点选或点「仅此」只采集指定平台。\n上次采集：${h(collectedAt)}` : '默认全端执行，也可点选或点「仅此」只采集指定平台。'}</div>
     <div class="collect-plat-head">
       <span>采集平台</span>
-      <button type="button" class="cp-all-btn" id="cpSelectAll">全选四端</button>
+      <button type="button" class="cp-all-btn" id="cpSelectAll">全选三端</button>
     </div>
     <div class="collect-plat-grid" id="cpGrid">
       ${keys.map(k => {
@@ -6490,7 +7349,7 @@ function showCollectModal(collectedAt = '') {
         </div>`;
       }).join('')}
     </div>
-    <div class="cp-hint" id="cpHint">将顺序采集四端最新后台数据。</div>
+    <div class="cp-hint" id="cpHint">将顺序采集三端最新后台数据。</div>
     <div class="modal-foot">
       <button type="button" class="btn" data-action="close-modal">取消</button>
       <button type="button" class="btn btn-dark" id="cpConfirmBtn">确认采集</button>
@@ -6521,7 +7380,7 @@ function showCollectModal(collectedAt = '') {
       hint.classList.add('is-warn');
     } else if (picked.length === keys.length) {
       confirmBtn.textContent = '确认采集';
-      hint.textContent = '将顺序采集四端最新后台数据。';
+      hint.textContent = '将顺序采集三端最新后台数据。';
       hint.classList.remove('is-warn');
     } else {
       const names = picked.map(k => PLAT_META[k]?.name || k).join(' / ');
@@ -6585,7 +7444,6 @@ function showArchiveModal(ep) {
         <label><input type="checkbox" name="arcPlat" value="xhs" checked>小红书</label>
         <label><input type="checkbox" name="arcPlat" value="dy" checked>抖音</label>
         <label><input type="checkbox" name="arcPlat" value="wx" checked>视频号</label>
-        <label><input type="checkbox" name="arcPlat" value="bili" checked>B站</label>
       </div>
     </div>
     <div class="modal-field"><span>事后形态归因标签（不限制生产）</span>
@@ -7015,59 +7873,76 @@ function showNewEpModal(preselectKw = '') {
   const occupied = _episodeOccupiedDateMap();
   const defaultPubDate = '';
   const allCtxs = buildTopicContexts();
-  const kwBuckets = new Map();
-  const ungrouped = [];
-  for (const x of allCtxs) {
-    const unused = _topicUnusedKwPairs(x.topic, Boolean(x.matchedEp || x.hasLinkedEp || x.isDoneOrApproved));
-    if (!unused.length) {
-      if (!x.matchedEp && !x.hasLinkedEp && !x.isDoneOrApproved) ungrouped.push(x);
-      continue;
-    }
-    const addedNk = new Set();
-    for (const p of unused) {
-      if (!p.nk || addedNk.has(p.nk)) continue;
-      addedNk.add(p.nk);
-      if (!kwBuckets.has(p.nk)) kwBuckets.set(p.nk, { labelCount: new Map(), rows: [] });
-      const b = kwBuckets.get(p.nk);
-      b.rows.push(x);
-      b.labelCount.set(p.eff, (b.labelCount.get(p.eff) || 0) + 1);
-    }
-  }
-  const kwGroups = new Map();
-  for (const [, b] of kwBuckets) {
-    const bestLabel = [...b.labelCount.entries()].sort((a, c) => c[1] - a[1] || a[0].length - c[0].length || a[0].localeCompare(c[0]))[0][0];
-    if (!kwGroups.has(bestLabel)) kwGroups.set(bestLabel, []);
-    kwGroups.get(bestLabel).push(...b.rows);
-  }
-  const kwEntries = [...kwGroups.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]));
-  const hasKws = kwEntries.length > 0;
+  // Only show truly upcoming active topics (exclude confirmed/published and 暂缓归档/【不发】)
+  const activeTopics = allCtxs
+    .map(x => x.topic)
+    .filter(t => {
+      if (!t || t.decision === 'confirmed' || t.episode_id) return false;
+      const title = String(t.title || '');
+      const notes = String(t.notes || '');
+      if (title.startsWith('【不发】') || notes.includes('【暂缓归档')) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const rank = t => {
+        const n = String(t.notes || '');
+        if (n.includes('待拍摄')) return 0;
+        if (n.includes('已排期')) return 1;
+        return 2;
+      };
+      return rank(a) - rank(b) || String(b.created_at || '').localeCompare(String(a.created_at || ''));
+    });
+
+  const allMats = [...(state?.materials || [])].sort((a, b) =>
+    (Number(Boolean(b.starred)) - Number(Boolean(a.starred))) || (Number(b.metrics?.likes || 0) - Number(a.metrics?.likes || 0))
+  );
+
   const wantNorm = _normTopicKw(preselectKw);
-  const matchedEntry = wantNorm ? kwEntries.find(([k]) => _normTopicKw(k) === wantNorm) : null;
-  const firstKw = matchedEntry ? matchedEntry[0] : (hasKws ? kwEntries[0][0] : (ungrouped.length ? '__none__' : ''));
-  const renderItemsForKey = key => {
-    const rows = key === '__none__' ? ungrouped : (kwGroups.get(key) || []);
-    if (!rows.length) return `<div class="link-bm-empty">暂无关联对标素材</div>`;
-    return rows.map(x => renderLinkBmItem(x).replace('<input type="checkbox"', `<input type="checkbox"${key && key !== '__none__' ? ' checked' : ''}`)).join('');
+  const matchedTopic = wantNorm ? activeTopics.find(t => _normTopicKw(t.title) === wantNorm || _normTopicKw(t.keyword) === wantNorm) : null;
+  const firstTopic = wantNorm ? matchedTopic : (activeTopics[0] || null);
+  const selectedMatIds = new Set();
+
+  const renderMatRows = (q = '') => {
+    const kw = String(q || '').trim().toLowerCase();
+    const list = (kw
+      ? allMats.filter(m => `${m.title || ''} ${m.author || ''} ${m.ref_code || ''} ${(m.hashtags || []).join(' ')}`.toLowerCase().includes(kw))
+      : allMats
+    ).slice(0, 30);
+    if (!list.length) return `<div class="link-bm-empty">未匹配到对标素材，换个关键词试试</div>`;
+    return list.map(m => {
+      const checked = selectedMatIds.has(m.id) ? ' checked' : '';
+      const lk = m.metrics?.likes != null ? `赞 ${compact(m.metrics.likes)}` : '';
+      const sv = m.metrics?.saves != null ? `藏 ${compact(m.metrics.saves)}` : '';
+      const meta = [m.ref_code, m.author, m.platform, lk, sv].filter(Boolean).join(' · ');
+      return `<label class="link-bm-item">
+        <input type="checkbox" data-mat-pick="${h(m.id)}" value="${h(m.id)}"${checked}>
+        ${m.cover_url ? `<img class="link-bm-thumb" src="${h(m.cover_url)}" alt="">` : ''}
+        <div class="link-bm-body">
+          <div class="link-bm-title">${h(m.title || '未命名素材')}</div>
+          <div class="link-bm-meta">${h(meta)}</div>
+        </div>
+      </label>`;
+    }).join('');
   };
+
   openModal(`
     <div class="modal-head"><h3>新建视频任务（视频${String(state?.pipeline?.next_num || '').padStart(2, '0')}）</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
-    ${(hasKws || ungrouped.length) ? `<div class="modal-field">
+    ${activeTopics.length ? `<div class="modal-field">
       <span style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <span>选择未使用的选题（${kwEntries.length}）</span>
-        <button type="button" class="btn btn-sm" data-action="open-cluster-keywords">AI 归类</button>
+        <span>选择待拍选题（${activeTopics.length}）</span>
+        <button type="button" class="btn btn-sm" id="newEpClearTopicBtn">手动填新题</button>
       </span>
       <div class="newep-kw-list" id="newEpKwList">
-        ${kwEntries.map(([kw, rows]) => {
-          const matCnt = rows.filter(x => x.m0?.id).length;
-          const badge = matCnt > 0 ? `<b>${matCnt}</b>` : `<b class="is-self">自创</b>`;
-          return `<button type="button" class="newep-kw-chip${kw === firstKw ? ' active' : ''}" data-newep-kw="${h(kw)}"><span>${h(kw)}</span>${badge}</button>`;
+        ${activeTopics.map(t => {
+          const isAct = firstTopic && t.id === firstTopic.id;
+          const badgeTxt = String(t.notes || '').includes('已排期') ? '已排期' : '待拍';
+          return `<button type="button" class="newep-kw-chip${isAct ? ' active' : ''}" data-newep-topic-id="${h(t.id)}" data-newep-kw="${h(t.title)}"><span>${h(t.title)}</span><b class="is-self">${badgeTxt}</b></button>`;
         }).join('')}
-        ${ungrouped.length ? `<button type="button" class="newep-kw-chip is-muted${firstKw === '__none__' ? ' active' : ''}" data-newep-kw="__none__"><span>未设关键词</span><b>${ungrouped.length}</b></button>` : ''}
       </div>
     </div>` : ''}
     <div class="modal-field">
       <span>本期选题标题</span>
-      <input id="newEpTitle" value="${h(firstKw && firstKw !== '__none__' ? firstKw : '')}" placeholder="输入或选择选题关键词">
+      <input id="newEpTitle" value="${h(firstTopic?.title || preselectKw || '')}" placeholder="点选上方选题，或直接输入新标题">
     </div>
     <div class="modal-field">
       <span style="display:flex;align-items:center;justify-content:space-between;gap:8px">
@@ -7076,13 +7951,19 @@ function showNewEpModal(preselectKw = '') {
       </span>
       <input id="newEpDate" type="date" value="${h(defaultPubDate)}">
     </div>
-    ${(hasKws || ungrouped.length) ? `<div class="modal-field">
+    <div class="modal-field">
       <span style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <span id="newEpBmLabel">关联对标素材（可多选）</span>
-        <span id="newEpBmCount" class="card-note"></span>
+        <button type="button" class="btn btn-sm" id="newEpExpandMatBtn">+ 关联对标素材（选填，从 ${allMats.length} 条对标库检索）</button>
+        <span style="display:inline-flex;align-items:center;gap:8px">
+          <span id="newEpBmCount" class="card-note">已选 0 条</span>
+          <button type="button" class="btn btn-sm" id="newEpToggleAllBtn" style="display:none">取消全选</button>
+        </span>
       </span>
-      <div id="newEpLinkBms" class="link-bm-list">${renderItemsForKey(firstKw)}</div>
-    </div>` : ''}
+      <div id="newEpMatPickerWrap" style="display:none;margin-top:6px">
+        <input id="newEpMatSearch" class="wb-input" type="search" placeholder="搜对标标题 / 博主名（如：江锵锵、露露、AI），可不选直接建任务">
+        <div id="newEpLinkBms" class="link-bm-list" style="margin-top:6px">${renderMatRows('')}</div>
+      </div>
+    </div>
     <div class="modal-foot">
       <button class="btn" data-action="close-modal">取消</button>
       <button class="btn btn-dark" id="confirmNewEpBtn" data-action="confirm-new-ep">创建任务</button>
@@ -7090,16 +7971,42 @@ function showNewEpModal(preselectKw = '') {
   `);
   const modalEl = $('modal');
   const listEl = $('newEpLinkBms');
+  const searchEl = $('newEpMatSearch');
+  const expandMatBtn = $('newEpExpandMatBtn');
+  const matPickerWrap = $('newEpMatPickerWrap');
   const countEl = $('newEpBmCount');
+  const toggleAllBtn = $('newEpToggleAllBtn');
+  const clearTopicBtn = $('newEpClearTopicBtn');
   const titleEl = $('newEpTitle');
   const dateEl = $('newEpDate');
   const warnEl = $('newEpDateWarn');
   const submitBtn = $('confirmNewEpBtn');
+  modalEl.dataset.selectedMatIds = '[]';
+
+  expandMatBtn?.addEventListener('click', () => {
+    if (!matPickerWrap) return;
+    const opening = matPickerWrap.style.display === 'none';
+    matPickerWrap.style.display = opening ? 'block' : 'none';
+    expandMatBtn.textContent = opening
+      ? '▾ 收起对标素材列表'
+      : `+ 关联对标素材（选填，从 ${allMats.length} 条对标库检索）`;
+    if (opening) searchEl?.focus();
+  });
+
   const syncCount = () => {
-    if (!listEl || !countEl) return;
-    const n = listEl.querySelectorAll('input[type="checkbox"]:checked').length;
-    countEl.textContent = `已选 ${n} 条`;
+    modalEl.dataset.selectedMatIds = JSON.stringify([...selectedMatIds]);
+    if (countEl) countEl.textContent = `已选 ${selectedMatIds.size} 条`;
+    if (toggleAllBtn) toggleAllBtn.style.display = selectedMatIds.size > 0 ? 'inline-flex' : 'none';
   };
+  toggleAllBtn?.addEventListener('click', () => {
+    selectedMatIds.clear();
+    if (listEl) listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = false; });
+    syncCount();
+  });
+  clearTopicBtn?.addEventListener('click', () => {
+    modalEl?.querySelectorAll('[data-newep-kw]').forEach(b => b.classList.remove('active'));
+    if (titleEl) { titleEl.value = ''; titleEl.focus(); }
+  });
   const syncDateGuard = () => {
     if (!dateEl || !warnEl || !submitBtn) return;
     const v = dateEl.value.trim().slice(0, 10);
@@ -7117,12 +8024,19 @@ function showNewEpModal(preselectKw = '') {
     btn.addEventListener('click', () => {
       const kw = btn.dataset.newepKw || '';
       modalEl.querySelectorAll('[data-newep-kw]').forEach(b => b.classList.toggle('active', b === btn));
-      if (titleEl && kw !== '__none__') titleEl.value = kw;
-      if (listEl) listEl.innerHTML = renderItemsForKey(kw);
-      syncCount();
+      if (titleEl) titleEl.value = kw;
     });
   });
-  listEl?.addEventListener('change', syncCount);
+  listEl?.addEventListener('change', e => {
+    const cb = e.target.closest('input[type="checkbox"][data-mat-pick]');
+    if (!cb) return;
+    if (cb.checked) selectedMatIds.add(cb.value);
+    else selectedMatIds.delete(cb.value);
+    syncCount();
+  });
+  searchEl?.addEventListener('input', () => {
+    if (listEl) listEl.innerHTML = renderMatRows(searchEl.value);
+  });
   dateEl?.addEventListener('input', syncDateGuard);
   dateEl?.addEventListener('change', syncDateGuard);
   syncCount();
@@ -7868,19 +8782,32 @@ function syncBackToTop() {
 
 function render() {
   if (!state) return;
+  const prevArtPhoneScroll = tab === 'articles' ? ($('artPhoneScroll')?.scrollTop || 0) : 0;
+  const prevArtMdScroll = tab === 'articles' ? ($('artMdIn')?.scrollTop || 0) : 0;
+  const prevArtNavScroll = tab === 'articles' ? ($('artNavList')?.scrollTop || 0) : 0;
+  const prevArtKey = tab === 'articles' ? activeArticleKey : '';
   saveUIState();
   renderHeader();
   const studioFits = tab === 'studio' && activeEpisodes().length > 0;
-  $('app').className = (tab === 'overview' || studioFits) ? 'canvas fit-screen' : 'canvas';
+  const artFits = tab === 'articles' && Boolean((articlesData?.drafts?.length || 0) + (articlesData?.scheduled?.length || 0));
+  $('app').className = (tab === 'overview' || studioFits || artFits) ? 'canvas fit-screen' : 'canvas';
   const views = {
     overview: renderOverview,
     benchmarks: renderBenchmarks,
     topics: renderTopics,
     studio: renderStudio,
+    articles: renderArticleStudio,
     lab: renderLab,
     sponsor: renderSponsor
   };
   $('app').innerHTML = (views[tab] || renderOverview)();
+  if (tab === 'articles') {
+    if ($('artNavList') && prevArtNavScroll > 0) $('artNavList').scrollTop = prevArtNavScroll;
+    if (prevArtKey && prevArtKey === activeArticleKey) {
+      if ($('artPhoneScroll') && prevArtPhoneScroll > 0) $('artPhoneScroll').scrollTop = prevArtPhoneScroll;
+      if ($('artMdIn') && prevArtMdScroll > 0) $('artMdIn').scrollTop = prevArtMdScroll;
+    }
+  }
   bindHeroTilt();
   bindInlinePlayers();
   bindCoverFits($('app'));
@@ -7998,7 +8925,7 @@ document.addEventListener('click', async e => {
     }
     return;
   }
-  const btn = e.target.closest('button');
+  const btn = e.target.closest('button, tr[data-diag]');
     const clickAct = e.target.closest('[data-action]')?.dataset?.action;
     if (!btn && (clickAct === 'toggle-play' || clickAct === 'bm-toggle-play' || clickAct === 'hook-toggle-play' || clickAct === 'modal-toggle-play')) {
       const vidMap = {
@@ -8142,7 +9069,7 @@ document.addEventListener('click', async e => {
       }
       return;
     }
-    if (btn.dataset.tsub) { topicSub = btn.dataset.tsub; saveUIState(); return render(); }
+    if (btn.dataset.tsub) { topicSub = btn.dataset.tsub; topicLibScope = 'all'; saveUIState(); return render(); }
     if (btn.dataset.ccDelSession) {
       const cid = btn.dataset.ccDelSession;
       const ok = await showConfirm({ title: '删除共创会话', message: '确认删除该共创会话及草稿吗？（不影响选题池和已立项期夹）', confirmText: '删除', danger: true });
@@ -8181,11 +9108,18 @@ document.addEventListener('click', async e => {
       }
       return;
     }
-    if (btn.dataset.tlscope) { topicLibScope = btn.dataset.tlscope; return render(); }
+    if (btn.dataset.tlscope) { topicLibScope = btn.dataset.tlscope; saveUIState(); return render(); }
     if (btn.dataset.poolMode) { topicPoolMode = btn.dataset.poolMode === 'library' ? 'library' : 'keywords'; saveUIState(); return render(); }
-    if (btn.dataset.usedOrigin) { usedOriginFilter = btn.dataset.usedOrigin; saveUIState(); return render(); }
+    if (btn.dataset.usedOrigin) { usedOriginFilter = btn.dataset.usedOrigin; if (usedOriginFilter === 'all') topicLibScope = 'all'; saveUIState(); return render(); }
     if (btn.dataset.tlview) { if (topicSub === 'used') { usedLibView = btn.dataset.tlview === 'card' ? 'card' : 'list'; } else { topicLibView = btn.dataset.tlview; } saveUIState(); return render(); }
     if (btn.dataset.newepPickKw) { return showNewEpModal(btn.dataset.newepPickKw); }
+    if (btn.dataset.artFromTopic) { return showNewArticleModal(btn.dataset.artFromTopic, 'gzh'); }
+    if (btn.dataset.artPickTopic) {
+      const inp = $('newArtTitleIn');
+      if (inp) inp.value = btn.dataset.artPickTopic;
+      document.querySelectorAll('.art-topic-chip').forEach(c => c.classList.toggle('active', c === btn));
+      return;
+    }
     if (btn.dataset.delKwGroup) {
       const info = window.__kwVariantsMap?.[btn.dataset.delKwGroup];
       if (!info || !(info.raws || []).length) return;
@@ -8462,6 +9396,68 @@ document.addEventListener('click', async e => {
     if (btn.dataset.diag) { activeDiagVid = btn.dataset.diag; saveUIState(); return render(); }
     if (btn.dataset.labPlat) { labPlat = btn.dataset.labPlat; saveUIState(); return render(); }
     if (btn.dataset.labBase) { labBase = btn.dataset.labBase; saveUIState(); return render(); }
+    if (btn.dataset.labRange) { labRange = btn.dataset.labRange; saveUIState(); return render(); }
+    if (btn.dataset.labBoardPlat) { labBoardPlat = btn.dataset.labBoardPlat; saveUIState(); return render(); }
+    if (btn.dataset.labCat) {
+      labCat = btn.dataset.labCat;
+      const allV = state?.dashboard?.videos || [];
+      if (labCat !== 'all') {
+        const match = allV.find(v => String(v.template || v.topic_category || '未分类').trim() === labCat);
+        if (match) activeDiagVid = match.id;
+        labBase = 'tpl';
+      } else {
+        labBase = 'all';
+      }
+      saveUIState();
+      return render();
+    }
+    if (btn.dataset.labSort) { labSort = btn.dataset.labSort; saveUIState(); return render(); }
+    if (btn.dataset.studioSub) {
+      studioSub = btn.dataset.studioSub === 'article' ? 'article' : 'video';
+      saveUIState();
+      if (studioSub === 'article' && !articlesData) fetchArticlesList(false);
+      return render();
+    }
+    if (btn.dataset.artStage) {
+      articleStageView = btn.dataset.artStage === 'scheduled' ? 'scheduled' : 'draft';
+      articleChannelFilter = 'all';
+      const pool = getStageArticlesPool();
+      activeArticleKey = pool[0]?.id || '';
+      if (activeArticleKey) {
+        const [st, ...rest] = activeArticleKey.split(':');
+        await fetchArticleDoc(st, rest.join(':'));
+      } else {
+        activeArticleDoc = null;
+        render();
+      }
+      return;
+    }
+    if (btn.dataset.artChan) {
+      articleChannelFilter = btn.dataset.artChan;
+      const pool = filterArticlesByChannel(getStageArticlesPool(), articleChannelFilter);
+      if (!pool.some(x => x.id === activeArticleKey)) {
+        activeArticleKey = pool[0]?.id || '';
+        if (activeArticleKey) {
+          const [st, ...rest] = activeArticleKey.split(':');
+          await fetchArticleDoc(st, rest.join(':'));
+        } else {
+          activeArticleDoc = null;
+          render();
+        }
+      } else {
+        render();
+      }
+      return;
+    }
+    if (btn.dataset.artPick) {
+      const [st, ...rest] = btn.dataset.artPick.split(':');
+      await fetchArticleDoc(st, rest.join(':'));
+      return;
+    }
+    if (btn.dataset.artTab) {
+      articleMidTab = btn.dataset.artTab === 'cover' ? 'cover' : 'edit';
+      return render();
+    }
     if (btn.dataset.copy) { await navigator.clipboard.writeText(btn.dataset.copy); return toast('已复制到剪贴板'); }
     if (btn.dataset.copyRef) {
       await navigator.clipboard.writeText(btn.dataset.copyRef);
@@ -8856,10 +9852,9 @@ document.addEventListener('click', async e => {
               <label><input type="checkbox" name="pfPlat" value="xhs" checked>小红书</label>
               <label><input type="checkbox" name="pfPlat" value="dy" checked>抖音</label>
               <label><input type="checkbox" name="pfPlat" value="wx" checked>视频号</label>
-              <label><input type="checkbox" name="pfPlat" value="bili" checked>B站</label>
             </div>
           </div>
-          <div class="modal-field"><span>内容声明（抖音/视频号/B站）</span>
+          <div class="modal-field"><span>内容声明（抖音/视频号）</span>
             <select id="pfDecl">
               <option value="personal_opinion" selected>个人观点 / 仅供参考</option>
               <option value="ai_generated">含 AI 生成内容</option>
@@ -9028,6 +10023,338 @@ document.addEventListener('click', async e => {
         if (curEp) await post('/api/pipeline/open', { stage: curEp.stage, folder_name: curEp.folder_name });
         return toast('已在 Finder 中打开该期文件夹');
       case 'open-new-ep': return showNewEpModal();
+      case 'art-toggle-nav': {
+        articleNavOpen = !articleNavOpen;
+        return render();
+      }
+      case 'art-reload': {
+        await fetchArticlesList(true);
+        return toast('已重载 Obsidian 主线内容目录');
+      }
+      case 'art-new-modal': {
+        const defChan = ['gzh', 'xhs_dy', 'x'].includes(articleChannelFilter) ? articleChannelFilter : 'gzh';
+        return showNewArticleModal('', defChan);
+      }
+      case 'confirm-art-new': {
+        const title = $('newArtTitleIn')?.value?.trim() || '';
+        if (!title) throw new Error('请输入文章标题');
+        const channel = $('newArtChannelSel')?.value || 'gzh';
+        const created = await post('/api/articles/create', { title, channel });
+        $('modal')?.close();
+        articleStageView = 'draft';
+        articleChannelFilter = channel;
+        activeArticleDoc = created;
+        activeArticleKey = created.id;
+        articleMidTab = 'edit';
+        tab = 'articles';
+        await fetchArticlesList(true);
+        return toast(`已新建并同步至 Obsidian：${created.filename}`);
+      }
+      case 'art-save':
+      case 'art-refresh-html': {
+        if (!activeArticleDoc || articleBusy) return;
+        const doExport = action === 'art-refresh-html';
+        const prevPhoneTop = $('artPhoneScroll')?.scrollTop || 0;
+        const prevMdTop = $('artMdIn')?.scrollTop || 0;
+        articleBusy = true;
+        render();
+        try {
+          const plats = [...document.querySelectorAll('input[name="artPubPlat"]:checked')].map(el => el.value);
+          const curChan = $('artChannelSel')?.value || activeArticleDoc.channel || 'gzh';
+          const saved = await post('/api/articles/save', {
+            stage: activeArticleDoc.stage,
+            filename: activeArticleDoc.filename,
+            title: $('artTitleIn')?.value?.trim() ?? activeArticleDoc.title,
+            channel: curChan,
+            content: $('artMdIn') ? $('artMdIn').value : activeArticleDoc.content,
+            style: $('artStyleSel')?.value || activeArticleDoc.style || 'zen',
+            cover_name: $('artCoverSel') ? $('artCoverSel').value : activeArticleDoc.cover_name,
+            summary: $('artSummaryIn') ? $('artSummaryIn').value : activeArticleDoc.summary,
+            x_copy: $('artXCopyIn') ? $('artXCopyIn').value : activeArticleDoc.x_copy,
+            scheduled_at: $('artSchedAtIn') ? String($('artSchedAtIn').value || '').replace('T', ' ').trim() : activeArticleDoc.scheduled_at,
+            scheduled_platforms: plats.length ? plats : (curChan === 'x' ? ['x'] : ['gzh']),
+            export_html: doExport,
+          });
+          activeArticleDoc = saved;
+          await fetchArticlesList(true);
+          requestAnimationFrame(() => {
+            if ($('artPhoneScroll')) $('artPhoneScroll').scrollTop = prevPhoneTop;
+            if ($('artMdIn')) $('artMdIn').scrollTop = prevMdTop;
+          });
+          return toast(doExport ? `已保存 Obsidian 并导出公众号 HTML：${saved.html_file}` : `已实时同步写入 Obsidian：${saved.filename}`);
+        } finally {
+          articleBusy = false;
+          render();
+          requestAnimationFrame(() => {
+            if ($('artPhoneScroll')) $('artPhoneScroll').scrollTop = prevPhoneTop;
+            if ($('artMdIn')) $('artMdIn').scrollTop = prevMdTop;
+          });
+        }
+      }
+      case 'art-copy-body': {
+        const bodyTxt = $('artMdIn')?.value || activeArticleDoc?.content || '';
+        if (!bodyTxt.trim()) return toast('正文为空', 2500, 'error');
+        await navigator.clipboard.writeText(bodyTxt);
+        return toast('已复制文章正文');
+      }
+      case 'art-copy-summary': {
+        const txt = $('artSummaryIn')?.value?.trim() || activeArticleDoc?.summary || '';
+        if (!txt) return toast('摘要为空', 2500, 'error');
+        await navigator.clipboard.writeText(txt);
+        return toast('已复制摘要 / 备注');
+      }
+      case 'art-fill-x-suggest': {
+        const sug = String(activeArticleDoc?.x_copy_suggested || '').trim();
+        if (!sug) return toast('当前正文暂无可提炼内容');
+        if ($('artXCopyIn')) $('artXCopyIn').value = sug;
+        if (activeArticleDoc) activeArticleDoc.x_copy = sug;
+        return toast('已填入正文提炼草稿，可自由修改或清空');
+      }
+      case 'art-copy-html': {
+        if (!activeArticleDoc?.html) return toast('暂无可复制的 HTML', 2500, 'error');
+        const htmlStr = activeArticleDoc.html;
+        const plainStr = activeArticleDoc.content || activeArticleDoc.title || '';
+        try {
+          if (window.ClipboardItem && navigator.clipboard?.write) {
+            const item = new ClipboardItem({
+              'text/html': new Blob([htmlStr], { type: 'text/html' }),
+              'text/plain': new Blob([plainStr], { type: 'text/plain' }),
+            });
+            await navigator.clipboard.write([item]);
+            return toast('已复制富文本微信 HTML，切到公众号后台 Cmd+V 直接粘贴！');
+          }
+        } catch {}
+        await navigator.clipboard.writeText(htmlStr);
+        return toast('已复制 HTML 源码（建议用 Chrome/Edge 以支持富文本粘贴）');
+      }
+      case 'art-copy-title': {
+        const txt = $('artTitleIn')?.value?.trim() || activeArticleDoc?.title || '';
+        if (!txt) return toast('标题为空', 2500, 'error');
+        await navigator.clipboard.writeText(txt);
+        return toast('已复制文章标题');
+      }
+      case 'art-copy-x': {
+        const txt = $('artXCopyIn')?.value?.trim() || activeArticleDoc?.x_copy || '';
+        if (!txt) return toast('Twitter 文案为空', 2500, 'error');
+        await navigator.clipboard.writeText(txt);
+        return toast('已复制 Twitter 文案');
+      }
+      case 'art-fullscreen-preview': {
+        if (!activeArticleDoc) return;
+        const cov = activeArticleDoc.cover_url || '';
+        openModal(`
+          <div class="modal-head">
+            <h3>公众号大屏预览 · ${h(activeArticleDoc.title || '')}</h3>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="btn btn-dark btn-sm" data-action="art-copy-html">📋 复制微信 HTML</button>
+              <button type="button" class="btn btn-sm" data-action="close-modal">关闭</button>
+            </div>
+          </div>
+          <div class="art-full-preview-body">
+            ${cov ? `<img src="${h(cov)}" style="width:100%;max-height:280px;object-fit:cover;border-radius:10px;margin-bottom:16px" alt="">` : ''}
+            <h2 style="margin:0 0 8px;font-size:22px;color:var(--ink)">${h(activeArticleDoc.title || '')}</h2>
+            <div style="font-size:var(--fs-xs);color:var(--muted);margin-bottom:18px;padding-bottom:12px;border-bottom:1px solid var(--border)">奇奇向前冲 · ${fmtNum(activeArticleDoc.word_count || 0)} 字</div>
+            ${activeArticleDoc.html || ''}
+          </div>
+        `, 'art-full-dlg');
+        return;
+      }
+      case 'art-prefill-modal': {
+        if (!activeArticleDoc) return;
+        const _now = new Date();
+        const todayStr = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
+        const curChan = activeArticleDoc.channel || 'gzh';
+        const defaultPlats = curChan === 'x' ? ['x'] : (articleShowXSync && String($('artXCopyIn')?.value || activeArticleDoc.x_copy || '').trim() ? ['gzh', 'x'] : ['gzh']);
+        const curPlats = activeArticleDoc.scheduled_platforms?.length ? activeArticleDoc.scheduled_platforms : defaultPlats;
+        const curSched = (activeArticleDoc.scheduled_at || `${todayStr} 20:00`).replace(' ', 'T').slice(0, 16);
+        openModal(`
+          <div class="modal-head"><h3>一键定时发布 · ${h(activeArticleDoc.title || '')}</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
+          <div class="modal-field"><span>目标文字平台</span>
+            <div class="modal-checks">
+              ${curChan !== 'x' ? `<label><input type="checkbox" name="artPubPlat" value="gzh" ${curPlats.includes('gzh') ? 'checked' : ''}>微信公众号</label>` : ''}
+              <label><input type="checkbox" name="artPubPlat" value="x" ${curPlats.includes('x') ? 'checked' : ''}>Twitter (X)</label>
+            </div>
+          </div>
+          <div class="modal-field"><span>计划定时发布时间</span>
+            <input id="artSchedAtIn" type="datetime-local" value="${h(curSched)}">
+          </div>
+          <div class="card-note">会先自动保存 Obsidian 原稿并导出最新微信 HTML，再用 ego-browser 打开对应后台预填内容（绝不自动点发送）。</div>
+          <div class="modal-foot">
+            <button class="btn" data-action="close-modal">取消</button>
+            <button class="btn btn-dark" data-action="art-prefill">🚀 预填并打开后台</button>
+          </div>
+        `);
+        return;
+      }
+      case 'art-gen-cover-modal': {
+        if (!activeArticleDoc) return;
+        openModal(`
+          <div class="modal-head"><h3>✨ 一键生成文章封面（存入 06_公众号封面/）</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
+          <div class="modal-field"><span>封面大字（1-2 行最佳）</span><input id="artCovHeadIn" value="${h($('artTitleIn')?.value?.trim() || activeArticleDoc.title || '')}"></div>
+          <div class="modal-field"><span>副标题（选填）</span><input id="artCovSubIn" placeholder="例如：2026 年终真实复盘"></div>
+          <div class="wb-form-row2">
+            <div class="modal-field"><span>画幅比例</span>
+              <select id="artCovRatioSel">
+                <option value="gzh" selected>2.35:1 公众号横封 (900×383)</option>
+                <option value="3x4">3:4 竖版封面 (900×1200)</option>
+              </select>
+            </div>
+            <div class="modal-field"><span>风格配色</span>
+              <select id="artCovThemeSel">
+                <option value="zen" selected>留白禅意（暖白+青灰）</option>
+                <option value="dark">深黑暖金（高对比）</option>
+                <option value="warm">温润纸感（米黄+琥珀）</option>
+              </select>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" data-action="close-modal">取消</button>
+            <button class="btn btn-dark" data-action="confirm-art-gen-cover">立即生成并绑定</button>
+          </div>
+        `);
+        return;
+      }
+      case 'confirm-art-gen-cover': {
+        if (!activeArticleDoc) return;
+        const headline = $('artCovHeadIn')?.value?.trim() || activeArticleDoc.title;
+        const subline = $('artCovSubIn')?.value?.trim() || '';
+        const ratio = $('artCovRatioSel')?.value || 'gzh';
+        const theme = $('artCovThemeSel')?.value || 'zen';
+        const updated = await post('/api/articles/generate-cover', {
+          stage: activeArticleDoc.stage,
+          filename: activeArticleDoc.filename,
+          headline, subline, ratio, theme,
+        });
+        $('modal')?.close();
+        activeArticleDoc = updated;
+        await fetchArticlesList(true);
+        return toast(`封面已生成并绑定：${updated.cover_name}`);
+      }
+      case 'art-prefill': {
+        if (!activeArticleDoc || articleBusy) return;
+        const plats = [...document.querySelectorAll('input[name="artPubPlat"]:checked')].map(el => el.value);
+        if (!plats.length) throw new Error('请至少勾选 1 个发布平台（公众号 / Twitter）');
+        const schedAt = String($('artSchedAtIn')?.value || '').replace('T', ' ').trim();
+        $('modal')?.close();
+        articleBusy = true;
+        render();
+        try {
+          // Save current edits first
+          await post('/api/articles/save', {
+            stage: activeArticleDoc.stage,
+            filename: activeArticleDoc.filename,
+            title: $('artTitleIn')?.value?.trim() ?? activeArticleDoc.title,
+            content: $('artMdIn') ? $('artMdIn').value : activeArticleDoc.content,
+            style: $('artStyleSel')?.value || activeArticleDoc.style || 'zen',
+            cover_name: $('artCoverSel') ? $('artCoverSel').value : activeArticleDoc.cover_name,
+            x_copy: $('artXCopyIn') ? $('artXCopyIn').value : activeArticleDoc.x_copy,
+            scheduled_at: schedAt,
+            scheduled_platforms: plats,
+            export_html: true,
+          });
+          toast('正在打开公众号 / Twitter 后台预填内容，请稍候…', 8000);
+          const res = await post('/api/articles/prefill', {
+            stage: activeArticleDoc.stage,
+            filename: activeArticleDoc.filename,
+            platforms: plats,
+            scheduled_at: schedAt,
+          });
+          const msgs = (res.results || []).map(x => `${x.label}：${x.message}`).join('；');
+          if (schedAt && activeArticleDoc.stage === 'draft') {
+            articleStageView = 'scheduled';
+            activeArticleKey = `scheduled:${activeArticleDoc.filename}`;
+          }
+          await fetchArticlesList(true);
+          return toast(msgs || (schedAt ? '已完成预填并同步挪入 03_已定时/' : '已完成后台预填，请切换至浏览器核对'), 6000);
+        } finally {
+          articleBusy = false;
+          render();
+        }
+      }
+      case 'art-move-scheduled': {
+        if (!activeArticleDoc || articleBusy) return;
+        const _now = new Date();
+        const todayStr = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
+        const curSched = (activeArticleDoc.scheduled_at || `${todayStr} 20:00`).replace(' ', 'T').slice(0, 16);
+        openModal(`
+          <div class="modal-head"><h3>审核通过 · 挪入「03_已定时」</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
+          <div class="modal-field"><span>定时发布时间（选填）</span><input id="artMoveSchedAtIn" type="datetime-local" value="${h(curSched)}"></div>
+          <div class="card-note">确认后会先保存当前修改，并把本地 Obsidian 文件从 <b>02_待发/</b> 同步挪入 <b>03_已定时/</b>。</div>
+          <div class="modal-foot">
+            <button class="btn" data-action="close-modal">取消</button>
+            <button class="btn btn-dark" data-action="confirm-art-move-scheduled">确认挪入 03_已定时</button>
+          </div>
+        `);
+        return;
+      }
+      case 'confirm-art-move-scheduled': {
+        if (!activeArticleDoc || articleBusy) return;
+        const schedAt = String($('artMoveSchedAtIn')?.value || '').replace('T', ' ').trim();
+        $('modal')?.close();
+        articleBusy = true;
+        render();
+        try {
+          await post('/api/articles/save', {
+            stage: activeArticleDoc.stage,
+            filename: activeArticleDoc.filename,
+            title: $('artTitleIn')?.value?.trim() ?? activeArticleDoc.title,
+            content: $('artMdIn') ? $('artMdIn').value : activeArticleDoc.content,
+            summary: $('artSummaryIn') ? $('artSummaryIn').value : activeArticleDoc.summary,
+            x_copy: $('artXCopyIn') ? $('artXCopyIn').value : activeArticleDoc.x_copy,
+          });
+          const moved = await post('/api/articles/move', {
+            stage: activeArticleDoc.stage,
+            filename: activeArticleDoc.filename,
+            to_stage: 'scheduled',
+            scheduled_at: schedAt,
+          });
+          articleStageView = 'scheduled';
+          articleChannelFilter = 'all';
+          activeArticleDoc = moved;
+          activeArticleKey = moved.id;
+          await fetchArticlesList(true);
+          return toast(`已审核通过并同步挪入本地 03_已定时/${moved.filename}`);
+        } finally {
+          articleBusy = false;
+          render();
+        }
+      }
+      case 'art-move-draft': {
+        if (!activeArticleDoc || activeArticleDoc.stage !== 'scheduled' || articleBusy) return;
+        articleBusy = true;
+        render();
+        try {
+          const moved = await post('/api/articles/move', {
+            stage: 'scheduled',
+            filename: activeArticleDoc.filename,
+            to_stage: 'draft',
+          });
+          articleStageView = 'draft';
+          articleChannelFilter = 'all';
+          activeArticleDoc = moved;
+          activeArticleKey = moved.id;
+          await fetchArticlesList(true);
+          return toast(`已退回并同步挪入本地 02_待发/${moved.filename}`);
+        } finally {
+          articleBusy = false;
+          render();
+        }
+      }
+      case 'art-archive': {
+        if (!activeArticleDoc) return;
+        const fromFolder = activeArticleDoc.folder || (activeArticleDoc.stage === 'scheduled' ? '03_已定时' : '02_待发');
+        const ok = await showConfirm({
+          title: '确认已发布并归档？',
+          message: `将把「${activeArticleDoc.filename}」从本地 ${fromFolder}/ 移入 04_已发布-手工存档/（Obsidian 同步生效）。`,
+          confirmText: '确认归档',
+        });
+        if (!ok) return;
+        await post('/api/articles/archive', { stage: activeArticleDoc.stage, filename: activeArticleDoc.filename });
+        activeArticleKey = '';
+        activeArticleDoc = null;
+        await fetchArticlesList(true);
+        return toast('已移入本地 04_已发布-手工存档/');
+      }
       case 'open-cluster-keywords': return showClusterKeywordsModal();
       case 'open-create-topic-kw': return showCreateTopicKeywordModal();
       case 'cc-goto-bench':
@@ -9101,35 +10428,34 @@ document.addEventListener('click', async e => {
         if (publish_date && occupied.has(publish_date.slice(0, 10))) {
           throw new Error(`${publish_date} 已被 ${occupied.get(publish_date.slice(0, 10))} 占用，每天最多 1 条`);
         }
-        const checkedIds = [...document.querySelectorAll('#newEpLinkBms input[type="checkbox"]:checked')].map(el => el.value).filter(Boolean);
-        const pickedKwBtn = document.querySelector('#newEpKwList .newep-kw-chip.active');
-        const pickedKw = (pickedKwBtn && pickedKwBtn.dataset.newepKw && pickedKwBtn.dataset.newepKw !== '__none__') ? pickedKwBtn.dataset.newepKw.trim() : '';
+        let matIds = [];
+        try { matIds = JSON.parse($('modal')?.dataset?.selectedMatIds || '[]') || []; } catch {}
+        const pickedBtn = document.querySelector('#newEpKwList .newep-kw-chip.active');
+        const pickedTopicId = pickedBtn?.dataset?.newepTopicId || '';
         _inFlightActions.add('confirm-new-ep');
         btn.disabled = true;
         try {
           const created = await post('/api/pipeline/create', { title, publish_date });
-          if (created?.video_id && checkedIds.length) {
-            await Promise.all(checkedIds.map(id => {
-              const tp = (state?.topics || []).find(x => x.id === id);
-              const patch = { episode_id: created.video_id, decision: 'confirmed', need_dissect: false };
-              if (pickedKw && tp) {
-                const prevUsed = Array.isArray(tp.used_keywords) ? tp.used_keywords.slice() : [];
-                const nkPick = _normTopicKw(pickedKw);
-                if (!prevUsed.some(u => _normTopicKw(u) === nkPick)) prevUsed.push(pickedKw);
-                for (const p of _topicKwPairs(tp)) {
-                  if (p.nk === nkPick && p.raw && !prevUsed.some(u => _normTopicKw(u) === _normTopicKw(p.raw))) {
-                    prevUsed.push(p.raw);
+          if (created?.video_id) {
+            if (pickedTopicId) {
+              await post('/api/topics/update', { id: pickedTopicId, patch: { episode_id: created.video_id, decision: 'confirmed', need_dissect: false } });
+            }
+            if (matIds.length) {
+              await Promise.all(matIds.map(async mid => {
+                try {
+                  const r = await post('/api/topics/from-material', { material_id: mid, title });
+                  const tid = r?.topic?.id || r?.id;
+                  if (tid) {
+                    await post('/api/topics/update', { id: tid, patch: { episode_id: created.video_id, decision: 'confirmed', need_dissect: false } });
                   }
-                }
-                patch.used_keywords = prevUsed;
-              }
-              return post('/api/topics/update', { id, patch });
-            }));
+                } catch {}
+              }));
+            }
           }
           $('modal').close();
           if (created?.folder_name) studioEpKey = `producing:${created.folder_name}`;
           await loadState();
-          return toast(checkedIds.length ? `已新建视频任务：${created.folder_name}（已关联 ${checkedIds.length} 条对标）` : `已新建视频任务：${created.folder_name}`);
+          return toast(matIds.length ? `已新建视频任务：${created.folder_name}（已关联 ${matIds.length} 条对标素材）` : `已新建视频任务：${created.folder_name}`);
         } finally {
           _inFlightActions.delete('confirm-new-ep');
           btn.disabled = false;
@@ -9176,9 +10502,10 @@ document.addEventListener('click', async e => {
       case 'confirm-create-topic-kw': {
         const rawIn = $('newTopicKwIn')?.value?.trim() || '';
         const keywords = _parseKwInput(rawIn);
-        if (!keywords.length) return toast('请填写选题关键词');
+        if (!keywords.length) return toast('请填写选题标题或关键词');
         const account_scope = $('newTopicKwScope')?.value || scopePrimary();
-        const res = await post('/api/topics/create-keyword', { keywords, account_scope });
+        const category = $('newTopicCatSel')?.value || '待拍';
+        const res = await post('/api/topics/create-keyword', { keywords, account_scope, category });
         topicSub = 'library';
         topicPoolMode = 'keywords';
         $('modal').close();
@@ -9186,8 +10513,8 @@ document.addEventListener('click', async e => {
         const added = Number(res?.added || 0);
         const reused = Number(res?.reused || 0);
         if (added && reused) return toast(`已新建 ${added} 个，${reused} 个已存在`);
-        if (reused && !added) return toast('该关键词已存在');
-        return toast(`已新建选题关键词：${keywords.join(' / ')}`);
+        if (reused && !added) return toast('该选题已存在');
+        return toast(`已新建「${category}」选题：${keywords.join(' / ')}`);
       }
       case 'confirm-edit-topic-kw': {
         const tid = $('editTopicKwTid')?.value?.trim() || '';
@@ -9704,6 +11031,26 @@ document.addEventListener('input', e => {
     }
     return;
   }
+  if (e.target.id === 'artTitleIn' && activeArticleDoc) {
+    const newTitle = e.target.value;
+    const trimmed = newTitle.trim();
+    const maxLen = activeArticleDoc.channel === 'xhs_dy' ? 20 : 64;
+    if ($('artTitleLen')) {
+      $('artTitleLen').textContent = String(newTitle.length);
+      $('artTitleLen').style.color = newTitle.length > maxLen ? 'var(--red)' : 'var(--ink)';
+    }
+    if ($('artPhoneHeadTitle')) $('artPhoneHeadTitle').textContent = trimmed || '未命名文章';
+    const actNavTitle = document.querySelector('#artNavList .art-nav-item.active .art-nav-title');
+    if (actNavTitle) actNavTitle.textContent = trimmed || '未命名文章';
+    const mdEl = $('artMdIn');
+    if (mdEl && trimmed) {
+      const curMd = mdEl.value;
+      if (/^#\s+.*$/m.test(curMd)) {
+        mdEl.value = curMd.replace(/^#\s+.*$/m, `# ${trimmed}`);
+      }
+    }
+    return;
+  }
   if (e.target.id === 'qNet' || e.target.id === 'qRebate') {
     quoteNet = Math.max(0, Number($('qNet')?.value || 0));
     quoteRebate = Number($('qRebate')?.value || 30);
@@ -9733,6 +11080,75 @@ document.addEventListener('change', async e => {
     impClassifySeq++;
     clearTimeout(impClassifyTimer);
     setImportScopeHint('');
+    return;
+  }
+  if (e.target.id === 'artStyleSel' && activeArticleDoc) {
+    const newStyle = e.target.value;
+    try {
+      const saved = await post('/api/articles/save', {
+        stage: activeArticleDoc.stage,
+        filename: activeArticleDoc.filename,
+        content: $('artMdIn') ? $('artMdIn').value : activeArticleDoc.content,
+        title: $('artTitleIn')?.value?.trim() ?? activeArticleDoc.title,
+        style: newStyle,
+      });
+      activeArticleDoc = saved;
+      render();
+      toast(`已切换排版风格：${newStyle}`);
+    } catch (err) { toast(err.message, 3200, 'error'); }
+    return;
+  }
+  if (e.target.id === 'artTitleIn' && activeArticleDoc) {
+    const nextTitle = e.target.value.trim();
+    if (!nextTitle || nextTitle === activeArticleDoc.title) return;
+    try {
+      const saved = await post('/api/articles/save', {
+        stage: activeArticleDoc.stage,
+        filename: activeArticleDoc.filename,
+        title: nextTitle,
+        content: $('artMdIn') ? $('artMdIn').value : undefined,
+      });
+      activeArticleDoc = saved;
+      const stagePool = getStageArticlesPool();
+      const hit = stagePool.find(x => x.id === saved.id);
+      if (hit) hit.title = saved.title;
+      toast('标题已同步修改到本地 Obsidian 文件');
+    } catch (err) { toast(err.message, 3200, 'error'); }
+    return;
+  }
+  if (e.target.id === 'artChannelSel' && activeArticleDoc) {
+    const newChan = e.target.value;
+    try {
+      const saved = await post('/api/articles/save', {
+        stage: activeArticleDoc.stage,
+        filename: activeArticleDoc.filename,
+        channel: newChan,
+      });
+      activeArticleDoc = saved;
+      if (articleChannelFilter !== 'all') articleChannelFilter = newChan;
+      await fetchArticlesList(true);
+      toast(`已调整发布归属：${saved.channel_label || newChan}`);
+    } catch (err) { toast(err.message, 3200, 'error'); }
+    return;
+  }
+  if (e.target.id === 'artSyncXToggle') {
+    if (activeArticleDoc && $('artSummaryIn')) activeArticleDoc.summary = $('artSummaryIn').value;
+    if (activeArticleDoc && $('artXCopyIn')) activeArticleDoc.x_copy = $('artXCopyIn').value;
+    articleShowXSync = Boolean(e.target.checked);
+    render();
+    return;
+  }
+  if (e.target.id === 'artCoverSel' && activeArticleDoc) {
+    try {
+      const saved = await post('/api/articles/save', {
+        stage: activeArticleDoc.stage,
+        filename: activeArticleDoc.filename,
+        cover_name: e.target.value,
+      });
+      activeArticleDoc = saved;
+      render();
+      toast(e.target.value ? `已绑定封面：${e.target.value}` : '已取消绑定封面');
+    } catch (err) { toast(err.message, 3200, 'error'); }
     return;
   }
   if (e.target.id === 'radarSortSel') { radarSort = e.target.value; radarPage = 1; return updateGalleryResultsDOM(); }
@@ -10043,7 +11459,7 @@ function connectEventsSSE() {
         serverOnline = true;
         if (d.revision && lastDataRevision && d.revision !== lastDataRevision) {
           const studioPlaying = Boolean($('studioVideo') && !$('studioVideo').paused && !$('studioVideo').ended);
-          const uiBusy = Boolean($('modal')?.open || $('confirmDlg')?.open || $('videoDlg')?.open || isComposingSearch || isAnyInputFocused() || studioPlaying);
+          const uiBusy = Boolean(tab === 'articles' || $('modal')?.open || $('confirmDlg')?.open || $('videoDlg')?.open || isComposingSearch || isAnyInputFocused() || studioPlaying);
           if (!uiBusy) {
             loadState({ force: true }).catch(() => {});
           }

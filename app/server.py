@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote
 
+import articles
 import autoresearch
 import classifier
 import dissect
@@ -149,7 +150,20 @@ def _serve_file_with_range(handler: BaseHTTPRequestHandler, file_path: Path):
         pass
 
 
-def _enrich_dashboard_and_pipeline(dash: dict, pipe: dict):
+def _find_cached_video_cover(data_root: Path, vid: str):
+    if not data_root or not vid:
+        return None
+    covers_dir = paths.metrics_dir(data_root) / "covers"
+    if not covers_dir.is_dir():
+        return None
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        cand = (covers_dir / f"{vid}{ext}").resolve()
+        if is_relative_to(cand, covers_dir.resolve()) and cand.is_file():
+            return cand
+    return None
+
+
+def _enrich_dashboard_and_pipeline(dash: dict, pipe: dict, data_root: Path = None):
     ep_by_vid = {}
     for stage_key in ("producing", "ready", "published"):
         for ep in pipe.get(stage_key) or []:
@@ -163,12 +177,15 @@ def _enrich_dashboard_and_pipeline(dash: dict, pipe: dict):
             }
             ep_by_vid[ep["video_id"]] = ep
     for v in dash.get("videos") or []:
-        ep = ep_by_vid.get(v.get("id"))
+        vid = str(v.get("id") or "")
+        ep = ep_by_vid.get(vid)
         if ep:
             v["cover_url"] = ep.get("cover_url") or ""
             v["video_url"] = ep.get("video_url") or ""
             v["folder_name"] = ep.get("folder_name") or ""
             v["stage"] = ep.get("stage") or "published"
+        if not v.get("cover_url") and data_root and _find_cached_video_cover(data_root, vid):
+            v["cover_url"] = f"/api/media/video-cover/{quote(vid, safe='')}"
         dy = v.get("dy")
         if isinstance(dy, dict) and dy.get("rec_source_pct") is None:
             ps_list = ((dy.get("play_source") or {}).get("play_source")) or []
@@ -198,8 +215,8 @@ def _data_revision(root: Path) -> str:
     proj = metrics.project_dir(root)
     mdir = metrics.metrics_dir(root)
     watch_paths = [
-        mdir,
         mdir / "video_registry.json",
+        mdir / "social_platforms.json",
         mdir / "实验批台账.md",
         mdir / "当前生产指令.md",
         mdir / "prediction" / "model_state.json",
@@ -209,6 +226,17 @@ def _data_revision(root: Path) -> str:
         mdir / "prediction" / "public_priors.json",
         mdir / "workbench.db",
     ]
+    try:
+        wal = mdir / "workbench.db-wal"
+        if wal.is_file() and wal.stat().st_size > 0:
+            watch_paths.append(wal)
+    except OSError:
+        pass
+    try:
+        snaps = sorted((mdir / "snapshots").glob("*.json*"), reverse=True)[:1]
+        watch_paths.extend(snaps)
+    except OSError:
+        pass
     for stage_name in ("生产中", "已发布"):
         sdir = proj / stage_name
         watch_paths.append(sdir)
@@ -294,7 +322,24 @@ def serve(root, port=0, builder=None, workspace=None):
     except Exception:
         pass
     manager = Jobs(root)
-    token = secrets.token_urlsafe(24)
+    # Persist local server token inside .ai/ (0600) so service restarts don't break open tabs with 403
+    _tok_file = root / ".ai" / "server_token"
+    token = ""
+    try:
+        if _tok_file.is_file():
+            t = _tok_file.read_text(encoding="utf-8").strip()
+            if len(t) >= 24:
+                token = t
+    except OSError:
+        token = ""
+    if not token:
+        token = secrets.token_urlsafe(24)
+        try:
+            _tok_file.parent.mkdir(parents=True, exist_ok=True)
+            _tok_file.write_text(token, encoding="utf-8")
+            os.chmod(_tok_file, 0o600)
+        except OSError:
+            pass
     assets = Path(__file__).parent / "static"
     if not assets.is_dir():
         assets = Path(__file__).resolve().parents[1] / "assets"
@@ -306,7 +351,12 @@ def serve(root, port=0, builder=None, workspace=None):
     def _read_static_asset(file_name: str):
         fpath = assets / file_name
         st = fpath.stat()
-        sig = (st.st_mtime_ns, st.st_size)
+        if file_name == "index.html":
+            app_m = (assets / "app.js").stat().st_mtime_ns if (assets / "app.js").is_file() else 0
+            css_m = (assets / "styles.css").stat().st_mtime_ns if (assets / "styles.css").is_file() else 0
+            sig = (st.st_mtime_ns, st.st_size, app_m, css_m)
+        else:
+            sig = (st.st_mtime_ns, st.st_size)
         with _asset_cache_lock:
             cached = _asset_cache.get(file_name)
             if cached and cached[0] == sig:
@@ -314,6 +364,8 @@ def serve(root, port=0, builder=None, workspace=None):
         raw_text = fpath.read_text(encoding="utf-8")
         if file_name == "index.html":
             raw_text = raw_text.replace("__TOKEN__", token)
+            raw_text = raw_text.replace('href="/styles.css"', f'href="/styles.css?v={sig[3]}"')
+            raw_text = raw_text.replace('src="/app.js"', f'src="/app.js?v={sig[2]}"')
         raw_bytes = raw_text.encode("utf-8")
         gz_bytes = gzip.compress(raw_bytes, compresslevel=5) if len(raw_bytes) >= 1024 else None
         etag = '"' + hashlib.sha256(raw_bytes).hexdigest()[:16] + '"'
@@ -461,6 +513,40 @@ def serve(root, port=0, builder=None, workspace=None):
                     return _serve_file_with_range(self, fp)
                 except FileNotFoundError:
                     return self.send_error(404)
+            if path.startswith("/api/media/video-cover/"):
+                vid = unquote(path[len("/api/media/video-cover/"):]).strip()
+                if not vid or "/" in vid or "\\" in vid or ".." in vid:
+                    return self.send_error(404)
+                fp = _find_cached_video_cover(root, vid)
+                if not fp:
+                    return self.send_error(404)
+                return _serve_file_with_range(self, fp)
+            if path.startswith("/api/media/bm-asset/"):
+                fname = unquote(path[len("/api/media/bm-asset/"):]).strip()
+                if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                    return self.send_error(404)
+                bm_dir = (paths.metrics_dir(root) / "bm_media").resolve()
+                fp = (bm_dir / fname).resolve()
+                if not is_relative_to(fp, bm_dir) or not fp.is_file():
+                    return self.send_error(404)
+                return _serve_file_with_range(self, fp)
+            if path.startswith("/api/media/article-cover/"):
+                fname = unquote(path[len("/api/media/article-cover/"):]).strip()
+                try:
+                    fp = articles.resolve_cover_path(root, fname)
+                    return _serve_file_with_range(self, fp)
+                except FileNotFoundError:
+                    return self.send_error(404)
+            if path == "/api/articles":
+                return self.reply(articles.list_articles(root), head_only=head_only)
+            if path == "/api/articles/read":
+                stage = str((qs.get("stage") or ["draft"])[0]).strip()
+                fname = unquote(str((qs.get("filename") or [""])[0]).strip())
+                style = str((qs.get("style") or [""])[0]).strip() or None
+                try:
+                    return self.reply(articles.read_article(root, stage, fname, style=style), head_only=head_only)
+                except (FileNotFoundError, ValueError) as e:
+                    return self.reply({"error": str(e)}, 404, head_only=head_only)
             if path.startswith("/api/media/bm-cover/") or path.startswith("/api/media/bm-video/"):
                 is_cover = path.startswith("/api/media/bm-cover/")
                 bm_id = path.rsplit("/", 1)[-1]
@@ -572,7 +658,7 @@ def serve(root, port=0, builder=None, workspace=None):
                     ai["last_test"] = manager.ai_last_test(ai.get("provider") or settings["builder"])
                     dash = metrics.load_dashboard(root)
                     pipe = pipeline.scan_pipeline(root)
-                    _enrich_dashboard_and_pipeline(dash, pipe)
+                    _enrich_dashboard_and_pipeline(dash, pipe, root)
                     benchmarks = dissect.scan_local_benchmarks(proj_dir, dissect_cache_dir)
                     ratchet = autoresearch.compute_ratchet(dash)
                     hist_series, fans_net, fan_growth = metrics.load_overview_series(root, dash, days=30)
@@ -802,7 +888,7 @@ def serve(root, port=0, builder=None, workspace=None):
                 if route_path == "/api/report":
                     dash = metrics.load_dashboard(root)
                     pipe = pipeline.scan_pipeline(root)
-                    _enrich_dashboard_and_pipeline(dash, pipe)
+                    _enrich_dashboard_and_pipeline(dash, pipe, root)
                     return self.reply(sponsor.build_client_report(dash, str(payload.get("video_id") or "")))
                 if route_path == "/api/quote":
                     rebate_raw = payload.get("rebate_pct")
@@ -990,10 +1076,11 @@ def serve(root, port=0, builder=None, workspace=None):
                     allowed_sc = store.scopes()
                     req_sc = payload.get("account_scope")
                     scope = req_sc if req_sc in allowed_sc else allowed_sc[0]
+                    req_cat = str(payload.get("category") or "").strip()[:30]
                     added = reused = 0
                     results = []
                     for kw_item in kw_list:
-                        topic, created = store.create_keyword_topic(kw_item, account_scope=scope)
+                        topic, created = store.create_keyword_topic(kw_item, account_scope=scope, category=req_cat or None)
                         results.append(topic["id"])
                         added += int(created)
                         reused += int(not created)
@@ -1550,6 +1637,71 @@ def serve(root, port=0, builder=None, workspace=None):
                         "auto_submit": bool(payload.get("auto_submit", False)),
                         "force": force_push,
                     })}, 202)
+                if route_path == "/api/articles/save":
+                    res = articles.save_article(
+                        root,
+                        stage=str(payload.get("stage") or "draft").strip(),
+                        filename=str(payload.get("filename") or "").strip(),
+                        content=payload.get("content"),
+                        title=payload.get("title"),
+                        channel=payload.get("channel"),
+                        style=payload.get("style"),
+                        cover_name=payload.get("cover_name"),
+                        summary=payload.get("summary"),
+                        x_copy=payload.get("x_copy"),
+                        scheduled_at=payload.get("scheduled_at"),
+                        scheduled_platforms=payload.get("scheduled_platforms"),
+                        export_html=bool(payload.get("export_html", False)),
+                    )
+                    return self.reply(res)
+                if route_path == "/api/articles/create":
+                    res = articles.create_article(
+                        root,
+                        title=str(payload.get("title") or "").strip(),
+                        initial_body=str(payload.get("content") or ""),
+                        channel=str(payload.get("channel") or "gzh").strip(),
+                    )
+                    return self.reply(res)
+                if route_path == "/api/articles/generate-cover":
+                    res = articles.generate_article_cover(
+                        root,
+                        stage=str(payload.get("stage") or "draft").strip(),
+                        filename=str(payload.get("filename") or "").strip(),
+                        headline=str(payload.get("headline") or "").strip(),
+                        subline=str(payload.get("subline") or "").strip(),
+                        ratio=str(payload.get("ratio") or "gzh").strip(),
+                        theme=str(payload.get("theme") or "zen").strip(),
+                    )
+                    return self.reply(res)
+                if route_path == "/api/articles/prefill":
+                    plats = payload.get("platforms")
+                    if not isinstance(plats, list) or not plats:
+                        plats = ["gzh"]
+                    res = articles.prefill_article_browser(
+                        root,
+                        stage=str(payload.get("stage") or "draft").strip(),
+                        filename=str(payload.get("filename") or "").strip(),
+                        platforms=[str(p).strip() for p in plats if str(p).strip() in ("gzh", "x")],
+                        scheduled_at=str(payload.get("scheduled_at") or "").strip(),
+                    )
+                    return self.reply(res)
+                if route_path == "/api/articles/move":
+                    res = articles.move_article_stage(
+                        root,
+                        from_stage=str(payload.get("stage") or "draft").strip(),
+                        filename=str(payload.get("filename") or "").strip(),
+                        to_stage=str(payload.get("to_stage") or "scheduled").strip(),
+                        scheduled_at=payload.get("scheduled_at"),
+                        scheduled_platforms=payload.get("scheduled_platforms"),
+                    )
+                    return self.reply(res)
+                if route_path == "/api/articles/archive":
+                    res = articles.archive_article(
+                        root,
+                        filename=str(payload.get("filename") or "").strip(),
+                        stage=str(payload.get("stage") or "draft").strip(),
+                    )
+                    return self.reply(res)
                 if route_path == "/api/pipeline/archive":
                     fname = str(payload.get("folder_name") or "").strip()
                     res = pipeline.archive_published(

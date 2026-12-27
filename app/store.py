@@ -1490,12 +1490,13 @@ class Store:
             self._write_table("topics", items)
             return t, True
 
-    def create_keyword_topic(self, keyword, account_scope=None):
+    def create_keyword_topic(self, keyword, account_scope=None, category=None):
         kw = " ".join(str(keyword or "").split()).strip()[:80]
         if not kw:
             raise ValueError("请填写选题关键词")
         scopes = self.scopes()
         scope = account_scope if account_scope in scopes else scopes[0]
+        cat = str(category or "").strip()[:30]
         kw_key = kw.lower()
         def _apply(items):
             for t in items:
@@ -1517,6 +1518,8 @@ class Store:
                 "created_at": now(),
                 "updated_at": now(),
             }
+            if cat:
+                t["topic_category"] = cat
             items.append(t)
             return items, (t, True)
         return self.mutate("topics", _apply)

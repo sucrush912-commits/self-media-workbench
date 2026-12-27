@@ -738,6 +738,7 @@ def scan_pipeline(data_root: Path) -> Dict[str, Any]:
                 "prefill_platforms": prefill_platforms,
                 "scheduled_publish_at": scheduled_publish_at,
                 "scheduled_platforms": scheduled_platforms,
+                "platform_schedules": st_meta.get("platform_schedules") if isinstance(st_meta.get("platform_schedules"), dict) else {},
                 "auto_archive_enabled": auto_archive_enabled,
                 "auto_archive_last_error": auto_archive_last_error,
                 "pulled_feishu_msg_ids": st_meta.get("pulled_feishu_msg_ids") or [],
