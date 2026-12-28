@@ -2826,7 +2826,10 @@ button.scope-tag:hover{filter:brightness(.95)}
 .art-nav-badge.is-x{background:var(--x-bg);color:var(--x)}
 .art-nav-badge.is-sched{background:var(--blue-bg);color:var(--blue)}
 .art-col{display:flex;flex-direction:column;gap:9px;min-height:0;height:100%;overflow:hidden;padding:13px 15px}
+.art-col .stage-col-head{flex-wrap:wrap;gap:6px 8px}
 .art-col .stage-col-title{white-space:nowrap}
+.art-preview-tools{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-left:auto;min-width:0}
+.art-preview-tools .btn-sm{padding:4px 8px;white-space:nowrap}
 .art-phone-shell{flex:1 1 0;min-height:0;display:flex;flex-direction:column;border-radius:16px;border:1px solid var(--border-strong);background:#fff;overflow:hidden;box-shadow:0 6px 20px rgba(15,23,42,.05)}
 .art-phone-bar{display:flex;align-items:center;justify-content:space-between;padding:8px 14px;border-bottom:1px solid var(--border);background:var(--subtle);font-size:var(--fs-xs);color:var(--muted);flex-shrink:0}
 .art-phone-scroll{flex:1 1 0;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;background:#fff;padding-bottom:28px;scroll-behavior:auto}

@@ -2809,7 +2809,7 @@ function renderArticleStudio() {
       <section class="card art-col">
         <div class="stage-col-head">
           <h3 class="card-title stage-col-title">${previewTitle}</h3>
-          <div style="display:flex;align-items:center;gap:6px">
+          <div class="art-preview-tools">
             ${isGzh ? `<select id="artStyleSel" class="sel-pill" style="padding:3px 8px;font-size:var(--fs-xs)">
               ${styles.map(s => `<option value="${h(s.id)}" ${s.id === curStyle ? 'selected' : ''}>${h(s.name)}</option>`).join('')}
             </select>` : ''}
