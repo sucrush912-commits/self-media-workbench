@@ -111,14 +111,22 @@ def articles_root(data_root: Optional[Path] = None) -> Path:
     env_dir = str(os.environ.get("WORKBENCH_ARTICLES_DIR") or "").strip()
     if env_dir:
         return Path(env_dir).expanduser().resolve()
-    cand = Path("/Users/qiqi/苏打的内容中心/主线内容")
-    if cand.is_dir():
-        return cand.resolve()
     if data_root:
+        cfg_file = Path(data_root).resolve() / "config.json"
+        if cfg_file.is_file():
+            try:
+                cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+                cfg_dir = str((cfg or {}).get("articles_root") or "").strip()
+                if cfg_dir:
+                    p = Path(cfg_dir).expanduser().resolve()
+                    if p.is_dir():
+                        return p
+            except Exception:
+                pass
         fallback = Path(data_root).resolve().parent / "文章"
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
-    return cand
+    return Path.cwd() / "文章"
 
 
 STAGE_FOLDERS: Dict[str, str] = {
