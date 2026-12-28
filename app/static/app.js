@@ -166,8 +166,9 @@ let wbSetup = {
   scopes: ['主账号', '副账号'],
   features: { sponsor: false, extra_platforms: false, getnote: false, tikhub: false, feishu: false },
 };
-const scopePrimary = () => (wbSetup.scopes && wbSetup.scopes[0]) || '主账号';
-const scopeSecondary = () => (wbSetup.scopes && wbSetup.scopes[1]) || '副账号';
+const scopeList = () => (Array.isArray(wbSetup.scopes) && wbSetup.scopes.length ? wbSetup.scopes : ['主账号', '副账号']);
+const scopePrimary = () => scopeList()[0] || '主账号';
+const scopeSecondary = () => scopeList()[1] || scopePrimary();
 const activeTabs = () => TABS.filter(t => !t.feature || Boolean(wbSetup.features?.[t.feature]));
 
 async function loadSetupStatus() {
@@ -911,6 +912,7 @@ async function loadState(opts = {}) {
   serverOnline = true;
   serverLastCheck = new Date().toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
   state = nextState;
+  if (Array.isArray(state?.config?.scopes) && state.config.scopes.length) wbSetup.scopes = state.config.scopes;
   if (state?.data_revision) lastDataRevision = String(state.data_revision);
   if (!briefDraft) briefDraft = state.sample_brief || '';
   if (!briefResult && state.sample_brief_analysis) briefResult = state.sample_brief_analysis;
@@ -2891,37 +2893,39 @@ function syncSearchClearBtn(inputEl) {
 
 function renderScopeTabs(items, activeScope, attrName) {
   const totalAll = items.length;
-  const s1 = scopePrimary();
-  const s2 = scopeSecondary();
-  const totalAI = items.filter(x => itemScopes(x).includes(s1)).length;
-  const totalAIGC = items.filter(x => itemScopes(x).includes(s2)).length;
-  return `<div class="view-toggle scope-tabs-pill" role="tablist" aria-label="账号筛选">
+  const scopes = scopeList();
+  const btns = scopes.map(sc => {
+    const cnt = items.filter(x => itemScopes(x).includes(sc)).length;
+    return `<button type="button" class="${activeScope === sc ? 'active' : ''}" ${attrName}="${h(sc)}">${h(sc)}<span class="num">${cnt}</span></button>`;
+  }).join('');
+  return `<div class="view-toggle scope-tabs-pill" role="tablist" aria-label="分组筛选">
     <button type="button" class="${activeScope === 'all' ? 'active' : ''}" ${attrName}="all">全部<span class="num">${totalAll}</span></button>
-    <button type="button" class="${activeScope === s1 ? 'active' : ''}" ${attrName}="${h(s1)}">${h(s1)}<span class="num">${totalAI}</span></button>
-    <button type="button" class="${activeScope === s2 ? 'active' : ''}" ${attrName}="${h(s2)}">${h(s2)}<span class="num">${totalAIGC}</span></button>
+    ${btns}
   </div>`;
 }
 
 function renderScopeBadges(item, attrName, idVal, interactive = true) {
   const scopes = itemScopes(item);
-  const s1 = scopePrimary();
-  const s2 = scopeSecondary();
+  const allScopes = scopeList();
+  const clsMap = ['ai', 'aigc', 'sc-2', 'sc-3'];
   return scopes.map(sc => {
-    const cls = sc === s2 ? 'aigc' : 'ai';
+    const idx = allScopes.indexOf(sc);
+    const cls = clsMap[idx >= 0 ? idx % clsMap.length : 0];
     if (!interactive) return `<span class="scope-tag ${cls}">${h(sc)}</span>`;
-    const tip = scopes.length > 1 ? `点击移除 ${sc}` : `点击切换 ${s1} / ${s2}`;
+    const tip = scopes.length > 1 ? `点击移除 ${sc}` : `点击切换分组（${allScopes.join(' / ')}）`;
     return `<button type="button" class="scope-tag ${cls}" ${attrName}="${h(idVal)}" data-scope-val="${h(sc)}" title="${h(tip)}">${h(sc)}</button>`;
   }).join('');
 }
 
 function nextScopesAfterClick(curScopes, clickedScope) {
-  const s1 = scopePrimary();
-  const s2 = scopeSecondary();
+  const allScopes = scopeList();
   if (curScopes.length > 1) {
     const rest = curScopes.filter(s => s !== clickedScope);
     return rest.length ? rest : [clickedScope];
   }
-  return [curScopes[0] === s2 ? s1 : s2];
+  const idx = allScopes.indexOf(curScopes[0]);
+  const next = allScopes[(idx >= 0 ? idx + 1 : 0) % allScopes.length];
+  return [next];
 }
 
 function buildGalleryData() {
@@ -4097,9 +4101,8 @@ function showAddTopicKeywordModal(mid) {
 }
 
 function showCreateTopicKeywordModal() {
-  const s1 = scopePrimary();
-  const s2 = scopeSecondary();
-  const defaultScope = (topicLibScope === s2) ? s2 : s1;
+  const scopes = scopeList();
+  const defaultScope = scopes.includes(topicLibScope) ? topicLibScope : scopes[0];
   const catOpts = ['待拍', '文字选题', 'AI教程', '商业案例', '思考判断', '直播切片'];
   const defaultCat = catOpts.includes(topicLibScope) ? topicLibScope : '待拍';
   openModal(`
@@ -4116,10 +4119,9 @@ function showCreateTopicKeywordModal() {
         </select>
       </div>
       <div class="modal-field">
-        <span>所属账号</span>
+        <span>所属分组</span>
         <select id="newTopicKwScope" class="wb-select">
-          <option value="${h(s1)}" ${defaultScope === s1 ? 'selected' : ''}>${h(s1)}</option>
-          <option value="${h(s2)}" ${defaultScope === s2 ? 'selected' : ''}>${h(s2)}</option>
+          ${scopes.map(sc => `<option value="${h(sc)}" ${defaultScope === sc ? 'selected' : ''}>${h(sc)}</option>`).join('')}
         </select>
       </div>
     </div>
@@ -8483,9 +8485,8 @@ function showImportModal() {
         <button type="button" class="${impTarget === 'material' ? 'active' : ''}" data-imp-target="material">爆款素材</button>
         <button type="button" class="${impTarget === 'creator' ? 'active' : ''}" data-imp-target="creator">对标账号</button>
       </div>
-      <div class="modal-checks" role="group" aria-label="归属账号">
-        <label><input type="checkbox" name="impScopeChk" value="${h(scopePrimary())}">${h(scopePrimary())}</label>
-        <label><input type="checkbox" name="impScopeChk" value="${h(scopeSecondary())}">${h(scopeSecondary())}</label>
+      <div class="modal-checks" role="group" aria-label="归属分组">
+        ${scopeList().map(sc => `<label><input type="checkbox" name="impScopeChk" value="${h(sc)}">${h(sc)}</label>`).join('')}
         <button type="button" class="btn btn-sm imp-ai-btn" id="impAiBtn" data-action="classify-import-ai">✨ AI 判别</button>
       </div>
     </div>
@@ -9959,8 +9960,9 @@ document.addEventListener('click', async e => {
         }
         const scopes = [...document.querySelectorAll('input[name="impScopeChk"]:checked')].map(el => el.value);
         if (!scopes.length) {
-          setImportScopeHint(`请先勾选归属账号（${scopePrimary()} / ${scopeSecondary()}），或点右侧「AI 判别」`, 'warn');
-          throw new Error(`请先勾选归属账号（${scopePrimary()} / ${scopeSecondary()}）`);
+          const allLabel = scopeList().join(' / ');
+          setImportScopeHint(`请先勾选归属分组（${allLabel}），或点右侧「AI 判别」`, 'warn');
+          throw new Error(`请先勾选归属分组（${allLabel}）`);
         }
         const scopeLabel = scopes.join(' + ');
         const resolvedTarget = impTargetManual

@@ -573,7 +573,8 @@ def _find_episode_assets(folder: Path) -> Dict[str, Any]:
     covers: Dict[str, Optional[Dict[str, Any]]] = {"3x4": None, "4x3": None, "16x9": None}
     fallback_cover = None
     for cp in imgs:
-        info = {"name": cp.name, "size_kb": round(cp.stat().st_size / 1024, 1)}
+        st = cp.stat()
+        info = {"name": cp.name, "size_kb": round(st.st_size / 1024, 1), "mtime": int(st.st_mtime)}
         if fallback_cover is None:
             fallback_cover = info
         ratio = _classify_cover_ratio(cp)

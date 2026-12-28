@@ -1416,6 +1416,8 @@ video::-webkit-media-controls-fullscreen-button{display:none !important}
 button.scope-tag{cursor:pointer;transition:all .14s}
 .scope-tag.ai{background:var(--green-bg);color:var(--green);border-color:rgba(18,128,92,.18)}
 .scope-tag.aigc{background:var(--purple-bg);color:var(--purple);border-color:rgba(109,74,255,.2)}
+.scope-tag.sc-2{background:rgba(225,29,72,.09);color:#be123c;border-color:rgba(225,29,72,.2)}
+.scope-tag.sc-3{background:var(--amber-bg);color:var(--amber);border-color:rgba(184,98,11,.22)}
 button.scope-tag:hover{filter:brightness(.95)}
 .scope-tabs-pill button span{font-size:var(--fs-meta);opacity:.68;font-weight:var(--fw-regular);margin-left:2px}
 .modal-scope-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:var(--fs-meta);font-weight:var(--fw-medium);color:var(--ink-2)}

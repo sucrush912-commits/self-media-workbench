@@ -169,10 +169,11 @@ def _enrich_dashboard_and_pipeline(dash: dict, pipe: dict, data_root: Path = Non
         for ep in pipe.get(stage_key) or []:
             qfn = quote(ep["folder_name"], safe="")
             ep["video_url"] = f"/api/media/ep/{stage_key}/video/{qfn}" if ep.get("assets", {}).get("video") else ""
-            ep["cover_url"] = f"/api/media/ep/{stage_key}/cover/{qfn}" if ep.get("assets", {}).get("cover") else ""
+            cov_main = ep.get("assets", {}).get("cover")
+            ep["cover_url"] = f"/api/media/ep/{stage_key}/cover/{qfn}?v={cov_main.get('mtime', 0)}" if cov_main else ""
             covs = ep.get("assets", {}).get("covers") or {}
             ep["cover_urls"] = {
-                ratio: (f"/api/media/ep/{stage_key}/cover_{ratio}/{qfn}" if covs.get(ratio) else "")
+                ratio: (f"/api/media/ep/{stage_key}/cover_{ratio}/{qfn}?v={covs[ratio].get('mtime', 0)}" if covs.get(ratio) else "")
                 for ratio in ("3x4", "4x3", "16x9")
             }
             ep_by_vid[ep["video_id"]] = ep
