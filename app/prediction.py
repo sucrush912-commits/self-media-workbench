@@ -662,6 +662,16 @@ def extract_episode_features(data_root: Path, video_id: str, use_llm: bool = Fal
     cover_p, video_p = _pick_cover_and_video(ep_dir)
     txt = _read_episode_text_bundle(ep_dir)
     phys = extract_physical_features(video_p, cover_p)
+    # Preserve cached real MP4 physical metrics if external video storage is temporarily disconnected
+    cached_phys = (existing_override or {}).get("physical") if isinstance(existing_override, dict) else None
+    if (video_p is None or phys.get("duration_sec", 0.0) <= 0.0) and isinstance(cached_phys, dict) and float(cached_phys.get("duration_sec") or 0.0) > 0.0:
+        for k in (
+            "duration_sec", "width", "height", "fps", "motion_score",
+            "scene_cuts_per_min", "speech_lufs", "speech_silence_ratio",
+            "speech_dynamic_range", "opening_lufs", "opening_speech_ratio",
+        ):
+            if k in cached_phys and cached_phys[k] is not None:
+                phys[k] = cached_phys[k]
     if phys.get("duration_sec", 0.0) <= 0.0:
         doc_dur = float(txt.get("doc_duration_sec") or 0.0)
         if doc_dur > 0.0:

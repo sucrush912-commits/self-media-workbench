@@ -1114,7 +1114,7 @@ class Store:
                     raise ValueError("封面链接需以 http:// 或 https:// 开头")
                 m["cover_url"] = cu
             if "account_scopes" in patch or "account_scope" in patch:
-                scopes = normalize_scopes(patch.get("account_scopes"), patch.get("account_scope"))
+                scopes = normalize_scopes(patch.get("account_scopes"), patch.get("account_scope"), default=self.default_scope())
                 _apply_scopes(m, scopes)
             if "hashtags" in patch:
                 raw_tags = patch["hashtags"]
@@ -1173,7 +1173,7 @@ class Store:
         parsed = parse_structured_notes(text)
         if not parsed:
             raise ValueError("未识别到有效的笔记信息（至少需要包含「笔记链接」或「笔记ID」）")
-        scopes = normalize_scopes(account_scopes, account_scope)
+        scopes = normalize_scopes(account_scopes, account_scope, default=self.default_scope())
         starter = bool(is_starter)
         ad_sample = bool(is_ad_sample)
         brand = str(brand_name or "").strip()[:60]
@@ -1408,7 +1408,7 @@ class Store:
         parsed = parse_structured_creator(text)
         if not parsed:
             raise ValueError("未识别到有效的博主信息（请至少包含博主名称）")
-        scopes = normalize_scopes(account_scopes, account_scope)
+        scopes = normalize_scopes(account_scopes, account_scope, default=self.default_scope())
         def _apply(items):
             added = updated = 0
             saved = []
@@ -1450,7 +1450,7 @@ class Store:
         return self.mutate("creators", _apply)
 
     def update_creator_scope(self, cid, scope="", scopes=None):
-        norm = normalize_scopes(scopes, scope)
+        norm = normalize_scopes(scopes, scope, default=self.default_scope())
         with self._locked():
             items = self._read_table("creators")
             for idx, existing in enumerate(items):
@@ -1581,7 +1581,7 @@ class Store:
             t = dict(items[idx])
             p = dict(raw_patch)
             if "account_scopes" in p or "account_scope" in p:
-                scopes = normalize_scopes(p.pop("account_scopes", None), p.pop("account_scope", None))
+                scopes = normalize_scopes(p.pop("account_scopes", None), p.pop("account_scope", None), default=self.default_scope())
                 _apply_scopes(t, scopes)
             if "keywords" in p:
                 kws = _clean_kw_list(p["keywords"])

@@ -23,7 +23,7 @@ WECHAT_STYLES: Dict[str, Dict[str, Any]] = {
         "id": "zen",
         "name": "留白禅意",
         "file_tag": "留白禅意(zen-whitespace)",
-        "desc": "奇奇常用 · 舒朗留白 + 青灰书卷感",
+        "desc": "推荐默认 · 舒朗留白 + 青灰书卷感",
         "font": "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif",
         "serif": "'Noto Serif SC', 'Songti SC', Georgia, 'Times New Roman', serif",
         "text": "#525252",
@@ -721,7 +721,7 @@ def save_article(
     if scheduled_at is not None:
         m["scheduled_at"] = str(scheduled_at).strip()
     if scheduled_platforms is not None:
-        m["scheduled_platforms"] = [str(p) for p in scheduled_platforms if p in ("gzh", "x")]
+        m["scheduled_platforms"] = [str(p) for p in scheduled_platforms if p in ("gzh", "x", "xhs", "dy")]
 
     use_style = str(m.get("style") or "zen")
     _, html_body = render_wechat_html(raw, style_id=use_style)
@@ -829,7 +829,7 @@ def move_article_stage(
     elif to_stage == "draft":
         m["scheduled_at"] = ""
     if scheduled_platforms is not None:
-        m["scheduled_platforms"] = [str(p) for p in scheduled_platforms if p in ("gzh", "x")]
+        m["scheduled_platforms"] = [str(p) for p in scheduled_platforms if p in ("gzh", "x", "xhs", "dy")]
     if to_stage == "published":
         m["archived_at"] = now()
     m["updated_at"] = now()
@@ -898,7 +898,15 @@ def generate_article_cover(
     pad = 54 if not is_vert else 72
     draw.rectangle([pad, pad, pad + 6, pad + (46 if not is_vert else 64)], fill=acc_hex)
     tag_font = _pick_cjk_font(22 if not is_vert else 28, bold=False)
-    today_tag = f"奇奇向前冲 · {datetime.datetime.now(TZ_CST).strftime('%Y.%m.%d')}"
+    brand_tag = "公众号"
+    cfg_file = Path(data_root).resolve() / "config.json"
+    if cfg_file.is_file():
+        try:
+            _cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            brand_tag = str((_cfg or {}).get("gzh_name") or (_cfg or {}).get("account_name") or (_cfg or {}).get("brand_name") or "公众号").strip() or "公众号"
+        except Exception:
+            pass
+    today_tag = f"{brand_tag} · {datetime.datetime.now(TZ_CST).strftime('%Y.%m.%d')}"
     draw.text((pad + 22, pad + (8 if not is_vert else 14)), today_tag, fill=mut_hex, font=tag_font)
 
     # Wrap headline cleanly (2 lines optimal)
@@ -1185,12 +1193,26 @@ def predict_article(data_root: Path, stage: str, filename: str, force: bool = Fa
             "likes": _pack_art_metric(gzh_base["log_likes"] + 0.25 + 0.75 * gzh_delta, 0.70, 0, 5000),
             "shares": _pack_art_metric(gzh_base["log_shares"] + 0.25 + 0.85 * gzh_delta, 0.75, 0, 5000),
         }
+    if "x" in plats:
+        x_delta = (
+            1.00 * (feats["share_trigger_score"] - 0.55)
+            + 0.90 * (feats["title_hook_clarity"] - 0.55)
+            + 0.75 * (feats["save_value_density"] - 0.55)
+            + 0.55 * (feats["topic_specificity"] - 0.55)
+        )
+        mu_x = 6.20 + x_delta
+        preds["x"] = {
+            "views": _pack_art_metric(mu_x, 0.95, 50, 200000),
+            "likes": _pack_art_metric(mu_x - 3.60 + 0.30 * (feats["save_value_density"] - 0.55), 0.95, 0, 10000),
+            "replies": _pack_art_metric(mu_x - 4.70 + 0.30 * (feats["emotional_resonance"] - 0.55), 1.00, 0, 3000),
+        }
 
     is_gzh_only = plats == ["gzh"]
+    is_x_only = plats == ["x"]
     prior_note = (
         f"基于公众号 {int(gzh_base['n'])} 篇历史中位阅读先验（独立文字轨，不混入视频模型）"
         if is_gzh_only and gzh_base["n"] > 0
-        else "图文冷启动先验（独立文字轨，待攒 5 篇红抖图文 T+3 实测后开启独立校准）"
+        else ("Twitter (X) 冷启动先验（独立文字轨，不混入视频模型）" if is_x_only else "图文冷启动先验（独立文字轨，待攒 5 篇红抖图文 T+3 实测后开启独立校准）")
     )
     rec = {
         "id": aid,

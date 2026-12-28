@@ -93,7 +93,8 @@ _KEEP_KEYS = _HIGH_SIGNAL_KEYS | {
 }
 
 
-def _extract_scopes(raw_scopes, raw_single=None) -> list:
+def _extract_scopes(raw_scopes, raw_single=None, allowed_scopes=None) -> list:
+    allowed = tuple(str(s).strip() for s in (allowed_scopes or VALID_SCOPES) if str(s).strip()) or VALID_SCOPES
     items = []
     if isinstance(raw_scopes, (list, tuple)):
         items.extend(str(x or "").strip() for x in raw_scopes)
@@ -101,7 +102,7 @@ def _extract_scopes(raw_scopes, raw_single=None) -> list:
         items.append(raw_scopes.strip())
     if raw_single and not items:
         items.append(str(raw_single).strip())
-    return [s for s in VALID_SCOPES if s in items]
+    return [s for s in allowed if s in items]
 
 
 def _clean_fragment(text: str) -> str:
@@ -240,7 +241,8 @@ def _table_sig(store, table: str):
 
 
 def _build_corpus(store, exclude_id: str = "") -> dict:
-    cache_key = (str(store.root), _table_sig(store, "materials"), _table_sig(store, "creators"), exclude_id)
+    allowed = tuple(store.scopes()) if hasattr(store, "scopes") else VALID_SCOPES
+    cache_key = (str(store.root), allowed, _table_sig(store, "materials"), _table_sig(store, "creators"), exclude_id)
     with _CORPUS_CACHE_LOCK:
         cached = _CORPUS_CACHE.get(cache_key)
         if cached is not None:
@@ -252,7 +254,7 @@ def _build_corpus(store, exclude_id: str = "") -> dict:
     for row in store.all("materials"):
         if exclude_id and row.get("id") == exclude_id:
             continue
-        scopes = _extract_scopes(row.get("account_scopes"), row.get("account_scope"))
+        scopes = _extract_scopes(row.get("account_scopes"), row.get("account_scope"), allowed_scopes=allowed)
         if not scopes:
             continue
         txt = _row_to_text(row, "material")
@@ -274,7 +276,7 @@ def _build_corpus(store, exclude_id: str = "") -> dict:
     for row in store.all("creators"):
         if exclude_id and row.get("id") == exclude_id:
             continue
-        scopes = _extract_scopes(row.get("account_scopes"), row.get("account_scope"))
+        scopes = _extract_scopes(row.get("account_scopes"), row.get("account_scope"), allowed_scopes=allowed)
         if not scopes:
             continue
         txt = _row_to_text(row, "creator")
@@ -401,9 +403,10 @@ def classify_local(store, text: str, target_hint: str = "", exclude_id: str = ""
             "reason": "有效关键词过少，请手动勾选或点 AI 判别",
         }
 
+    allowed = tuple(store.scopes()) if hasattr(store, "scopes") else VALID_SCOPES
     top_k = [(sim, d) for sim, d in ranked[:9] if sim >= 0.04]
     top_sim = top_k[0][0] if top_k else 0.0
-    scores = {s: 0.0 for s in VALID_SCOPES}
+    scores = {s: 0.0 for s in allowed}
     for sim, d in top_k:
         weight = (sim * sim) / max(1, len(d["scopes"]))
         for sc in d["scopes"]:
@@ -416,9 +419,11 @@ def classify_local(store, text: str, target_hint: str = "", exclude_id: str = ""
         hit = corpus["author_map"].get(a.lower())
         if hit:
             ascope, acount = hit
-            other = VALID_SCOPES[1] if ascope == VALID_SCOPES[0] else VALID_SCOPES[0]
-            raw_total = scores[ascope] + scores[other]
-            other_share = (scores[other] / raw_total) if raw_total > 0 else 0.0
+            if ascope not in scores:
+                continue
+            raw_total = sum(scores.values())
+            other_total = raw_total - scores[ascope]
+            other_share = (other_total / raw_total) if raw_total > 0 else 0.0
             if other_share < 0.72:
                 scores[ascope] += 0.25
                 author_matched = (a, ascope, acount)
@@ -440,15 +445,15 @@ def classify_local(store, text: str, target_hint: str = "", exclude_id: str = ""
     top_doc = top_k[0][1]
     top_title = top_doc["title"][:16] + ("…" if len(top_doc["title"]) > 16 else "")
 
-    # Exact/near duplicate labeled with both scopes keeps dual selection.
-    if len(top_doc["scopes"]) == 2 and top_sim >= 0.55:
+    # Exact/near duplicate labeled with multiple scopes keeps multi-selection.
+    if len(top_doc["scopes"]) >= 2 and top_sim >= 0.55:
         return {
-            "scopes": list(VALID_SCOPES),
+            "scopes": list(top_doc["scopes"]),
             "confidence": round(min(0.99, top_sim), 3),
             "top_sim": round(top_sim, 3),
             "uncertain": False,
             "method": "local",
-            "reason": f"高度匹配双账号参考「{top_title}」",
+            "reason": f"高度匹配多分组参考「{top_title}」",
         }
 
     if conf >= 0.72 and (top_sim >= 0.14 or author_matched):
@@ -591,8 +596,17 @@ def classify_ai(store, text: str, target_hint: str = "", timeout: int = 25) -> d
         f'其中 scopes 只能从 {scopes_opts} 中选择。'
     )
 
+    scope_schema = {
+        "type": "object",
+        "properties": {
+            "scopes": {"type": "array", "items": {"type": "string", "enum": list(scopes_list)}, "minItems": 1, "maxItems": 2},
+            "reason": {"type": "string"},
+        },
+        "required": ["scopes", "reason"],
+        "additionalProperties": False,
+    }
     try:
-        parsed = _run_json_engine(prompt, _SCOPE_SCHEMA, builder=builder, timeout=timeout)
+        parsed = _run_json_engine(prompt, scope_schema, builder=builder, timeout=timeout)
     except Exception as exc:
         safe = engines.safe_error(str(exc))
         return {
@@ -605,7 +619,7 @@ def classify_ai(store, text: str, target_hint: str = "", timeout: int = 25) -> d
             "reason": f"AI 调用失败：{safe[:48]}",
         }
 
-    scopes = _extract_scopes(parsed.get("scopes"))
+    scopes = _extract_scopes(parsed.get("scopes"), allowed_scopes=scopes_list)
     reason = str(parsed.get("reason") or "").strip()[:36]
     if not scopes:
         return {

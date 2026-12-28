@@ -2501,7 +2501,7 @@ function renderArticleStudio() {
         </div>
         <div class="art-phone-shell">
           <div class="art-phone-bar">
-            <span>${isX ? '@sodaxai888 · Twitter (X)' : (isXhsDy ? '小红书 / 抖音图文' : `奇奇向前冲 · ${h(styleName)}`)}</span>
+            <span>${isX ? `${h(state?.config?.twitter_handle || 'Twitter (X)')} · Twitter (X)` : (isXhsDy ? '小红书 / 抖音图文' : `${h(state?.config?.gzh_name || wbSetup.account_name || wbSetup.brand_name || '公众号')} · ${h(styleName)}`)}</span>
             ${isGzh
               ? `<button type="button" class="art-pub-copy" data-action="art-refresh-html" ${articleBusy ? 'disabled' : ''}>↻ 刷新并导出 HTML</button>`
               : `<span>${fmtNum(doc?.word_count || 0)} 字</span>`}
@@ -2509,14 +2509,14 @@ function renderArticleStudio() {
           <div class="art-phone-scroll" id="artPhoneScroll">
             ${isX ? `
               <div class="art-x-head">
-                <div class="art-x-avatar">S</div>
-                <div><div style="font-weight:var(--fw-bold);font-size:var(--fs-body)">苏打 Soda</div><div style="font-size:var(--fs-xs);color:var(--muted)">@sodaxai888 · Twitter (X) 专发</div></div>
+                <div class="art-x-avatar">${h((wbSetup.brand_name || wbSetup.account_name || 'X').slice(0, 1).toUpperCase())}</div>
+                <div><div style="font-weight:var(--fw-bold);font-size:var(--fs-body)">${h(wbSetup.brand_name || wbSetup.account_name || 'Twitter (X)')}</div><div style="font-size:var(--fs-xs);color:var(--muted)">${h(state?.config?.twitter_handle || 'Twitter (X)')} · Twitter (X) 专发</div></div>
               </div>
               <div class="art-x-notice">合规提醒：跨境金融 / 港卡等实历教程仅发 Twitter (X)，严禁同步小红书、抖音。</div>
             ` : (gzhCover ? `<img class="art-phone-cov" src="${h(gzhCover)}" alt="${h(doc?.title || '')}">` : '')}
             <div class="art-phone-head">
               <h4 id="artPhoneHeadTitle">${h(doc?.title || '未命名文章')}</h4>
-              <span>${isX ? 'X Article / Thread' : (isXhsDy ? '小红书 · 抖音长图文' : '奇奇向前冲')} · ${fmtNum(doc?.word_count || 0)} 字${isGzh && doc?.html_file ? ` · 已导出 HTML` : ''}</span>
+              <span>${isX ? 'X Article / Thread' : (isXhsDy ? '小红书 · 抖音长图文' : h(state?.config?.gzh_name || wbSetup.account_name || wbSetup.brand_name || '公众号'))} · ${fmtNum(doc?.word_count || 0)} 字${isGzh && doc?.html_file ? ` · 已导出 HTML` : ''}</span>
             </div>
             <div id="artHtmlPreview" class="art-html-preview">${doc?.html || ''}</div>
           </div>
@@ -5414,6 +5414,7 @@ function showArticlePredDetailModal(aid) {
   if (p.xhs) platSpecs.push(['xhs', '小红书图文', [['views', '阅读/曝光'], ['likes', '点赞数'], ['fans', '涨粉数']]]);
   if (p.dy) platSpecs.push(['dy', '抖音图文', [['plays', '阅读/播放'], ['likes', '点赞数'], ['fans', '涨粉数']]]);
   if (p.gzh) platSpecs.push(['gzh', '微信公众号', [['views', '阅读数'], ['likes', '点赞数'], ['shares', '转发数']]]);
+  if (p.x) platSpecs.push(['x', 'Twitter (X)', [['views', '曝光数'], ['likes', '点赞数'], ['replies', '回复数']]]);
 
   const tablesHtml = platSpecs.map(([pk, pname, cols]) => {
     const pp = p[pk] || {};
@@ -5467,16 +5468,18 @@ function renderArticleCompareRow(art) {
   const p = art.predictions || {};
   const busy = predictingVid === art.id;
   const isGzhOnly = art.channel === 'gzh' || (Object.keys(p).length === 1 && Boolean(p.gzh));
+  const isXOnly = art.channel === 'x' || (Object.keys(p).length === 1 && Boolean(p.x));
   const schedTxt = art.scheduled_at ? `定时 ${_fmtShortSched(art.scheduled_at)}` : '已定时';
   const platBadge = (art.scheduled_platforms || []).map(k => ({ xhs: '红', dy: '抖', gzh: '公', x: 'X' }[k] || k)).join('/');
   const rows = [];
   if (p.xhs) rows.push({ name: '小红书', cls: 'is-xhs', col1: p.xhs.views, col2: p.xhs.likes, col3: p.xhs.fans, col3Pref: '+' });
   if (p.dy) rows.push({ name: '抖音', cls: 'is-dy', col1: p.dy.plays, col2: p.dy.likes, col3: p.dy.fans, col3Pref: '+' });
   if (p.gzh) rows.push({ name: '公众号', cls: 'is-gzh', col1: p.gzh.views, col2: p.gzh.likes, col3: p.gzh.shares, col3Pref: '' });
+  if (p.x) rows.push({ name: 'Twitter', cls: 'is-dy', col1: p.x.views, col2: p.x.likes, col3: p.x.replies, col3Pref: '' });
 
   const bmLeft = `<div class="cmp-card cmp-bm-card is-empty"><div>
     <div style="font-weight:var(--fw-bold);color:var(--ink-2)">图文独立轨道</div>
-    <div class="card-note" style="margin-top:4px">与视频模型隔离 · ${h(isGzhOnly ? '21篇公众号先验' : '冷启动先验')}</div>
+    <div class="card-note" style="margin-top:4px">${h(art.prior_note || '与视频模型隔离 · 独立先验')}</div>
   </div></div>`;
 
   const myCard = `<article class="cmp-card cmp-my-card">
@@ -5503,7 +5506,7 @@ function renderArticleCompareRow(art) {
       <span class="tag tag-xs purple">${h(schedTxt)}</span>
     </div>
     <div class="cmp-pred-grid">
-      <div class="cpg-head"><span>平台</span><span></span><span>${isGzhOnly ? '阅读数' : '阅读/播'}</span><span>点赞数</span><span>${isGzhOnly ? '转发数' : '涨粉数'}</span></div>
+      <div class="cpg-head"><span>平台</span><span></span><span>${isGzhOnly ? '阅读数' : (isXOnly ? '曝光数' : '阅读/播')}</span><span>点赞数</span><span>${isGzhOnly ? '转发数' : (isXOnly ? '回复数' : '涨粉数')}</span></div>
       ${rows.map(r => `<div class="cpg-block ${r.cls}">
         <div class="cpg-plat-col"><span class="cpg-plat"><i></i>${r.name}</span></div>
         <div class="cpg-lines">
@@ -7086,7 +7089,7 @@ function renderLabOverviewBoard(videos, curId) {
   } else if (labBoardPlat === 'x') {
     kpi5Title = 'Twitter 粉丝';
     kpi5Val = fmtNum(accSum.x?.fans || 0);
-    kpi5Sub = '@sodaxai888';
+    kpi5Sub = state?.config?.twitter_handle || 'Twitter (X)';
   }
 
   const wxWarnHtml = (labBoardPlat === 'wx' && ph.wx?.status === 'auth_expired' && !rows.length)
@@ -10323,7 +10326,7 @@ document.addEventListener('click', async e => {
           <div class="art-full-preview-body">
             ${cov ? `<img src="${h(cov)}" style="width:100%;max-height:280px;object-fit:cover;border-radius:10px;margin-bottom:16px" alt="">` : ''}
             <h2 style="margin:0 0 8px;font-size:22px;color:var(--ink)">${h(activeArticleDoc.title || '')}</h2>
-            <div style="font-size:var(--fs-xs);color:var(--muted);margin-bottom:18px;padding-bottom:12px;border-bottom:1px solid var(--border)">奇奇向前冲 · ${fmtNum(activeArticleDoc.word_count || 0)} 字</div>
+            <div style="font-size:var(--fs-xs);color:var(--muted);margin-bottom:18px;padding-bottom:12px;border-bottom:1px solid var(--border)">${h(state?.config?.gzh_name || wbSetup.account_name || wbSetup.brand_name || '公众号')} · ${fmtNum(activeArticleDoc.word_count || 0)} 字</div>
             ${activeArticleDoc.html || ''}
           </div>
         `, 'art-full-dlg');
