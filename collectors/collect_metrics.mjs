@@ -146,9 +146,23 @@ let dyIgnoredIds = new Set();
 let dyStartSec = 0;
 let biliIgnoredIds = new Set();
 let biliStartSec = 0;
+let regXhsEntries = [];
+let regDyEntries = [];
 try {
   const regPath = path.resolve(path.dirname(cfg.outPath), "..", "video_registry.json");
   const reg = JSON.parse(await fs.readFile(regPath, "utf8"));
+  for (const v of (reg?.videos || [])) {
+    const pids = v?.platform_ids || {};
+    const pdate = v?.publish_date ? Date.parse(`${v.publish_date}T12:00:00+08:00`) : 0;
+    const xid = String(pids.xhs || "").trim();
+    if (/^[0-9a-f]{24}$/i.test(xid)) {
+      regXhsEntries.push({ id: xid, title: String(v.title || ""), post_time: Number.isNaN(pdate) ? 0 : pdate });
+    }
+    const did = String(pids.dy || "").trim();
+    if (/^\d{15,22}$/.test(did)) {
+      regDyEntries.push({ id: did, create_time: Number.isNaN(pdate) ? 0 : Math.floor(pdate / 1000) });
+    }
+  }
   const dyRule = reg?.platform_rules?.dy;
   if (Array.isArray(dyRule?.ignored_ids)) {
     dyIgnoredIds = new Set(dyRule.ignored_ids.map(String));
@@ -257,7 +271,8 @@ await p.cdp("Page.addScriptToEvaluateOnNewDocument", {
         /mmfinderassistant-bin\\/post\\/post_list/,
         /mmfinderassistant-bin\\/statistic\\/get_feed_lost_rate/,
         /mmfinderassistant-bin\\/statistic\\/feed_aggreagate_data_by_tab_type/,
-        // 抖音（严格排除评论正文与 wordCloud 评论热词）
+        /mmfinderassistant-bin\\/comment\\//,
+        // 抖音（含内容分析/进度曲线/流量分析/观众分析/单篇评论）
         /\\/aweme\\/v1\\/creator\\/user\\/info/,
         /\\/aweme\\/v1\\/notice\\/(multi\\/)?(\\?|$)/,
         /\\/dp\\/douyin\\/v1\\/creator\\/item\\/author_diagnosis/,
@@ -272,7 +287,11 @@ await p.cdp("Page.addScriptToEvaluateOnNewDocument", {
         /\\/janus\\/douyin\\/creator\\/data\\/fans\\/item\\/portrait/,
         /\\/janus\\/douyin\\/creator\\/data\\/fans\\/item\\/others/,
         /\\/janus\\/douyin\\/creator\\/data\\/diagnose\\/item_compare/,
-        // B站创作中心（严格排除评论正文、reply 与弹幕正文）
+        /\\/janus\\/douyin\\/creator\\/bff\\/data\\/progress\\/analysis\\/v2/,
+        /\\/janus\\/douyin\\/creator\\/bff\\/data\\/bullet\\/analysis\\/v2/,
+        /\\/janus\\/douyin\\/creator\\/data\\/item\\/chapter/,
+        /\\/web\\/api\\/third_party\\/aweme\\/api\\/comment\\/read\\/aweme\\/v1\\/web\\/comment\\/list\\/select/,
+        // B站创作中心
         /\\/x\\/web-interface\\/nav/,
         /\\/x\\/web\\/index\\/v2\\/home/,
         /\\/studio\\/growup\\/web\\/up\\/status/,
@@ -288,7 +307,7 @@ await p.cdp("Page.addScriptToEvaluateOnNewDocument", {
       ];
       function shouldCapture(url) {
         if (!url || typeof url !== "string") return false;
-        if (/wordCloud|comment|\\/x\\/v2\\/reply|\\/danmu\\/recent/i.test(url)) return false;
+        if (/\\/x\\/v2\\/reply|\\/danmu\\/recent/i.test(url)) return false;
         return ALLOW_RE.some(r => r.test(url));
       }
       function pushCap(item) {
@@ -626,6 +645,15 @@ try {
             (pm && (pm.permission_code !== 0 && pm.permission_code !== undefined));
           return nid && isVideo && postTime >= cutoffMs && !isPrivateOrRejected;
         });
+        if ((cfg.activeDays || 7) > 14 && regXhsEntries.length) {
+          const seenX = new Set(activeNotes.map(n => String(n.id || n.note_id)));
+          for (const rv of regXhsEntries) {
+            if (!seenX.has(rv.id)) {
+              seenX.add(rv.id);
+              activeNotes.push({ id: rv.id, title: rv.title, post_time: rv.post_time, type: 2 });
+            }
+          }
+        }
         xhs.expected_details = activeNotes.map(n => String(n.id || n.note_id)).filter(Boolean);
 
         const reuseXhsDet = canReuseDetail("xiaohongshu", "1005");
@@ -1096,8 +1124,9 @@ try {
         if (sp) wx.api_ok = { ...(wx.api_ok || {}), stat_post_list: true };
         wx.stat_post_list = statList;
 
-        // 对 7 天追踪窗内的单篇视频逐个点击「查看」进 postDetail，旁听留存曲线与 7 大来源分布
-        const activeWx = statList.filter(it => (it.createTime || 0) >= cutoffSec).slice(0, 8);
+        // 对追踪窗内的单篇视频逐个点击「查看」进 postDetail，旁听留存曲线与 8 大来源分布
+        const wxDetailCap = (cfg.activeDays || 7) > 14 ? 40 : 8;
+        const activeWx = statList.filter(it => (it.createTime || 0) >= cutoffSec).slice(0, wxDetailCap);
         wx.expected_details = activeWx.map(it => String(it.objectId || "")).filter(Boolean);
         const reuseWxDet = canReuseDetail("wechat_channels", "1005");
         const prevWxDetails = existingToday?.platforms?.wechat_channels?.post_details || {};
@@ -1365,14 +1394,52 @@ try {
             dyCandMap.set(id, { id, create_time: ct });
           }
         }
+        if ((cfg.activeDays || 7) > 14 && regDyEntries.length) {
+          for (const rv of regDyEntries) {
+            if (!dyCandMap.has(rv.id) && !isIgnoredDouyinItem(rv.id, rv.create_time)) {
+              dyCandMap.set(rv.id, { id: rv.id, create_time: rv.create_time });
+            }
+          }
+        }
+        const dyDetailCap = (cfg.activeDays || 7) > 14 ? 40 : 8;
         const activeDy = [...dyCandMap.values()]
           .filter(it => it.create_time === 0 || it.create_time >= cutoffSec)
           .sort((a, b) => Number(b.create_time || 0) - Number(a.create_time || 0))
-          .slice(0, 8);
+          .slice(0, dyDetailCap);
         dy.expected_details = activeDy.map(it => String(it.id)).filter(Boolean);
 
         const reuseDyDet = canReuseDetail("douyin", "1005");
         const prevDyDetails = existingToday?.platforms?.douyin?.work_details || {};
+        const mergeDyTrends = (capsList, baseTrend = null) => {
+          const out = { status_code: 0, status_msg: "", trend_map: { ...((baseTrend && baseTrend.trend_map) || {}) } };
+          let found = Boolean(baseTrend && baseTrend.trend_map && Object.keys(baseTrend.trend_map).length);
+          for (const c of capsList || []) {
+            if (/metrics_trend/.test(c.url || "") && c.data?.trend_map && typeof c.data.trend_map === "object") {
+              for (const [mk, mv] of Object.entries(c.data.trend_map)) {
+                out.trend_map[mk] = mv;
+                found = true;
+              }
+            }
+          }
+          return found ? prunePayload(out) : null;
+        };
+        const slimDyComments = (raw) => {
+          const arr = Array.isArray(raw?.comments) ? raw.comments : [];
+          return {
+            total: Number(raw?.total ?? arr.length) || 0,
+            has_more: Boolean(raw?.has_more),
+            items: arr.slice(0, 30).map(c => ({
+              cid: String(c?.cid || ""),
+              text: String(c?.text || "").slice(0, 300),
+              create_time: Number(c?.create_time || 0),
+              digg_count: Number(c?.digg_count || 0),
+              reply_count: Number(c?.reply_comment_total || 0),
+              is_author_digged: Boolean(c?.is_author_digged),
+              ip_label: String(c?.ip_label || ""),
+              user: String(c?.user?.nickname || c?.user_info?.nickname || "").slice(0, 40),
+            })),
+          };
+        };
         for (const it of activeDy) {
           const itemId = String(it.id || it.item_id_plain || it.item_id);
           const ctRaw = Number(it.create_time || 0);
@@ -1383,7 +1450,10 @@ try {
             ctMs > 0 &&
             (nowMs - ctMs) >= DETAIL_REUSE_MIN_AGE_MS &&
             prevDet.mget &&
-            prevDet.play_source
+            prevDet.play_source &&
+            prevDet.metrics_trend?.trend_map?.view_count &&
+            prevDet.progress_analysis !== undefined &&
+            prevDet.comments !== undefined
           ) {
             dy.work_details[itemId] = prevDet;
             dy.reused_details += 1;
@@ -1399,23 +1469,25 @@ try {
               await nav(`https://creator.douyin.com/creator-micro/work-management/work-detail/${itemId}?enter_from=content`, randBetween(2400, 3800));
             }
             const riskNow = await detectRiskOrCaptcha();
-            if (riskNow) return { risk: riskNow, hits: {} };
+            if (riskNow) return { risk: riskNow, hits: {}, allCaps: [] };
             const ov = await waitForApis([
               { name: "mget", re: /item\/mget/ },
               { name: "metrics_trend", re: /metrics_trend/ },
               { name: "item_compare", re: /diagnose\/item_compare/ },
             ], 11000);
             const merged = { ...ov.hits };
-            await humanWait(900, 1800);
+            await humanWait(900, 1700);
             try {
               await p.click('text="流量分析"', { label: "Douyin traffic tab" });
               const tr = await waitForApis([
                 { name: "play_source", re: /item\/play\/source/ },
                 { name: "search_keyword", re: /search\/keyword/ },
+                { name: "progress_analysis", re: /bff\/data\/progress\/analysis\/v2/ },
+                { name: "bullet_analysis", re: /bff\/data\/bullet\/analysis\/v2/ },
               ], 8000);
               for (const [k, v] of Object.entries(tr.hits)) merged[k] = v;
             } catch (e) {}
-            await humanWait(900, 1800);
+            await humanWait(850, 1600);
             try {
               await p.click('text="观众分析"', { label: "Douyin audience tab" });
               const au = await waitForApis([
@@ -1424,7 +1496,16 @@ try {
               ], 8000);
               for (const [k, v] of Object.entries(au.hits)) merged[k] = v;
             } catch (e) {}
-            return { risk: "", hits: merged };
+            await humanWait(750, 1400);
+            try {
+              await p.click('text="评论管理"', { label: "Douyin comment tab" });
+              const cm = await waitForApis([
+                { name: "comments", re: /comment\/list\/select/ },
+              ], 6500);
+              for (const [k, v] of Object.entries(cm.hits)) merged[k] = v;
+            } catch (e) {}
+            const allCaps = await readCap();
+            return { risk: "", hits: merged, allCaps };
           };
           const dyDet1 = await loadDyDetailOnce(false);
           if (dyDet1.risk) {
@@ -1433,6 +1514,7 @@ try {
             break;
           }
           const dyDetHits = { ...dyDet1.hits };
+          let mergedTrend = mergeDyTrends(dyDet1.allCaps);
           const dyMust = ["mget", "metrics_trend", "play_source", "portrait"];
           if (dyMust.some(k => !dyDetHits[k]) && !(await detectRiskOrCaptcha())) {
             await humanWait(1800, 3200);
@@ -1444,15 +1526,18 @@ try {
                 break;
               }
               for (const [k, v] of Object.entries(dyDet2.hits)) dyDetHits[k] = v;
+              mergedTrend = mergeDyTrends(dyDet2.allCaps, mergedTrend);
             } catch (e) {}
           }
           const mg = dyDetHits.mget;
-          const mt = dyDetHits.metrics_trend;
           const ps = dyDetHits.play_source;
           const sk = dyDetHits.search_keyword;
           const pt = dyDetHits.portrait;
           const po = dyDetHits.audience_others;
           const cmp = dyDetHits.item_compare;
+          const pa = dyDetHits.progress_analysis;
+          const ba = dyDetHits.bullet_analysis;
+          const cmt = dyDetHits.comments;
           const dyMiss = dyMust.filter(k => !dyDetHits[k]);
           if (dyMiss.length) {
             dy.missing_apis = [...(dy.missing_apis || []), `dy_det:${itemId}:${dyMiss.join("/")}`];
@@ -1460,12 +1545,15 @@ try {
           dy.work_details[itemId] = {
             item_id: itemId,
             mget: mg ? prunePayload(mg.data?.items?.[0] || mg.data) : null,
-            metrics_trend: mt ? prunePayload(mt.data) : null,
+            metrics_trend: mergedTrend || (dyDetHits.metrics_trend ? prunePayload(dyDetHits.metrics_trend.data) : null),
             play_source: ps ? prunePayload(ps.data) : null,
             search_keyword: sk ? prunePayload(sk.data) : null,
             portrait: pt ? prunePayload(pt.data) : null,
             audience_others: po ? prunePayload(po.data) : null,
             item_compare: cmp ? prunePayload(cmp.data) : null,
+            progress_analysis: pa ? prunePayload(pa.data) : null,
+            bullet_analysis: ba ? prunePayload(ba.data) : null,
+            comments: cmt ? slimDyComments(cmt.data) : { total: 0, has_more: false, items: [] },
           };
         }
       }

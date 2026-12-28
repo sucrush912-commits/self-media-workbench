@@ -476,8 +476,40 @@ def _build_video_diagnosis(v: Dict[str, Any], bm_all: Dict[str, Any]) -> Dict[st
     }
 
 
+def _merge_detail_maps(base: Dict[str, Any], older: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge per-video detail dicts: newest snapshot wins, older backfills missing videos and missing sub-keys."""
+    out = dict(base or {})
+    for vid, odet in (older or {}).items():
+        k = str(vid)
+        if not isinstance(odet, dict):
+            continue
+        cur = out.get(k)
+        if not isinstance(cur, dict):
+            out[k] = odet
+            continue
+        merged = dict(cur)
+        for sk, sv in odet.items():
+            if sv is None:
+                continue
+            cv = merged.get(sk)
+            if cv is None or (isinstance(cv, dict) and not cv) or (isinstance(cv, list) and not cv):
+                merged[sk] = sv
+            elif sk == "metrics_trend" and isinstance(cv, dict) and isinstance(sv, dict):
+                ctm = dict(cv.get("trend_map") or {})
+                stm = sv.get("trend_map") or {}
+                for mk, mv in stm.items():
+                    if mk not in ctm or not ctm.get(mk):
+                        ctm[mk] = mv
+                merged[sk] = {**cv, "trend_map": ctm}
+            elif sk == "comments" and isinstance(cv, dict) and isinstance(sv, dict):
+                if not (cv.get("items") or []) and (sv.get("items") or []):
+                    merged[sk] = sv
+        out[k] = merged
+    return out
+
+
 def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: List[Dict[str, Any]]) -> None:
-    """Read-only backfill of granular DY/WX/BILI metrics from raw YYYY-MM-DD.json[.gz] when missing in .analysis.json."""
+    """Read-only backfill of granular XHS/DY/WX/BILI metrics from raw YYYY-MM-DD.json[.gz] (merged across history)."""
     date_str = str(analysis.get("date") or "").strip()
     if not date_str:
         return
@@ -491,11 +523,33 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
     plats = raw.get("platforms") or {}
     acc = analysis.setdefault("account_summary", {})
 
+    # Backfill older snapshots' per-video details so videos outside the 7d active window retain full detail views
+    xhs_hist_details = dict((plats.get("xiaohongshu") or {}).get("note_details") or {})
+    dy_hist_details = dict((plats.get("douyin") or {}).get("work_details") or {})
+    wx_hist_details = dict((plats.get("wechat_channels") or {}).get("post_details") or {})
+    try:
+        all_raw_snaps = sorted(
+            [p for p in snap_dir.iterdir() if p.is_file() and re.match(r"^\d{4}-\d{2}-\d{2}\.json(?:\.gz)?$", p.name) and p != raw_path],
+            key=lambda p: p.name,
+            reverse=True,
+        )[:12]
+        for older_p in all_raw_snaps:
+            try:
+                oraw = metrics_store.load_json_auto(older_p)
+                oplats = oraw.get("platforms") or {}
+                xhs_hist_details = _merge_detail_maps(xhs_hist_details, (oplats.get("xiaohongshu") or {}).get("note_details") or {})
+                dy_hist_details = _merge_detail_maps(dy_hist_details, (oplats.get("douyin") or {}).get("work_details") or {})
+                wx_hist_details = _merge_detail_maps(wx_hist_details, (oplats.get("wechat_channels") or {}).get("post_details") or {})
+            except Exception:
+                continue
+    except Exception:
+        pass
+
     xhs_raw0 = plats.get("xiaohongshu") or {}
-    if xhs_raw0.get("status") == "ok":
+    if xhs_raw0.get("status") == "ok" or xhs_hist_details:
         xn_map = {str(n.get("id") or ""): n for n in (xhs_raw0.get("notes_list") or []) if isinstance(n, dict)}
         xp_map = {str(p.get("id") or ""): p for p in (xhs_raw0.get("posted_status") or []) if isinstance(p, dict)}
-        xd_map = {str(k): v for k, v in (xhs_raw0.get("note_details") or {}).items() if isinstance(v, dict)}
+        xd_map = {str(k): v for k, v in xhs_hist_details.items() if isinstance(v, dict)}
         for v in videos:
             xr = v.get("xhs")
             xid = str((v.get("platform_ids") or {}).get("xhs") or "").strip()
@@ -669,8 +723,8 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                 }
 
     dy_raw = plats.get("douyin") or {}
-    if dy_raw.get("status") == "ok":
-        wd_map = {str(k): v for k, v in (dy_raw.get("work_details") or {}).items()}
+    if dy_raw.get("status") == "ok" or dy_hist_details:
+        wd_map = {str(k): v for k, v in dy_hist_details.items() if isinstance(v, dict)}
         for v in videos:
             dy_rep = v.get("dy")
             did = str((v.get("platform_ids") or {}).get("dy") or "").strip()
@@ -722,7 +776,9 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                 "from": [{"kw": x.get("keyword") or "", "pct": round((_to_float(x.get("percent")) or 0.0) * 100.0, 1)} for x in (sk_raw.get("show_from") or []) if isinstance(x, dict)],
                 "inspire": [{"kw": x.get("keyword") or "", "pct": round((_to_float(x.get("percent")) or 0.0) * 100.0, 1)} for x in (sk_raw.get("inspire_search") or []) if isinstance(x, dict)],
             }
-            trend_raw = (((wd_map[did].get("metrics_trend") or {}).get("trend_map") or {}).get("view_count") or {}).get("0") or []
+            tmap = (wd_map[did].get("metrics_trend") or {}).get("trend_map") or {}
+            vc_dict = tmap.get("view_count") or {}
+            trend_raw = vc_dict.get("0") or next((v for v in vc_dict.values() if isinstance(v, list) and v), [])
             hourly_views = []
             for pt_item in trend_raw:
                 if not isinstance(pt_item, dict):
@@ -730,12 +786,95 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                 dt = str(pt_item.get("date_time") or "")
                 lbl = dt[5:16] if len(dt) >= 16 else dt
                 hourly_views.append({"time": lbl, "views": _to_int(pt_item.get("value"), 0)})
-            # Trim leading/trailing zeros cleanly while keeping last 48 points
             non_zero_idx = [i for i, p in enumerate(hourly_views) if p["views"] > 0]
             if non_zero_idx:
                 hourly_views = hourly_views[max(0, non_zero_idx[0] - 1):non_zero_idx[-1] + 1][-48:]
             else:
                 hourly_views = []
+            sc_dict = tmap.get("subscribe_count") or {}
+            sub_trend_raw = sc_dict.get("0") or next((v for v in sc_dict.values() if isinstance(v, list) and v), [])
+            hourly_fans = []
+            for pt_item in sub_trend_raw:
+                if not isinstance(pt_item, dict):
+                    continue
+                dt = str(pt_item.get("date_time") or "")
+                lbl = dt[5:16] if len(dt) >= 16 else dt
+                hourly_fans.append({"time": lbl, "fans": _to_int(pt_item.get("value"), 0)})
+            nz_f = [i for i, p in enumerate(hourly_fans) if p["fans"] > 0]
+            hourly_fans = hourly_fans[max(0, nz_f[0] - 1):nz_f[-1] + 1][-48:] if nz_f else []
+
+            # Official item_compare diagnosis (vs previous 10 works) + category labels
+            cmp_raw = wd_map[did].get("item_compare") or {}
+            cmp_item_meta = cmp_raw.get("item") or {}
+            cat_labels = [
+                str(lbl.get("Name") or "").strip()
+                for lbl in (cmp_item_meta.get("first_label"), cmp_item_meta.get("second_label"))
+                if isinstance(lbl, dict) and str(lbl.get("Name") or "").strip()
+            ]
+            compare_rows = []
+            for cm in (cmp_raw.get("metrics") or []):
+                if not isinstance(cm, dict) or not cm.get("name_desc"):
+                    continue
+                mtype = _to_int(cm.get("metric_type"), 0)
+                sv = _to_float(cm.get("self_value"))
+                cv = _to_float(cm.get("compare_value"))
+                dv = _to_float(cm.get("diff_value"), allow_negative=True)
+                unit = "%" if mtype == 0 else ("s" if mtype == 2 else "")
+                if unit == "%":
+                    sv = round(sv * 100.0, 2) if sv is not None else None
+                    cv = round(cv * 100.0, 2) if cv is not None else None
+                    dv = round(dv * 100.0, 2) if dv is not None else None
+                elif unit == "s":
+                    sv = round(sv, 1) if sv is not None else None
+                    cv = round(cv, 1) if cv is not None else None
+                    dv = round(dv, 1) if dv is not None else None
+                compare_rows.append({
+                    "name": str(cm.get("name") or ""),
+                    "label": str(cm.get("name_desc") or ""),
+                    "unit": unit,
+                    "self_val": sv,
+                    "compare_val": cv,
+                    "diff_val": dv,
+                    "affect_type": _to_int(cm.get("affect_type"), 0),
+                    "suggestion": str(cm.get("suggestion") or "").strip(),
+                })
+            # Progress analysis (rewind/fast-forward hotspots & retention points)
+            prog_raw = wd_map[did].get("progress_analysis") or {}
+            def _prog_pts(arr):
+                out_p = []
+                for it in (arr or []):
+                    if not isinstance(it, dict):
+                        continue
+                    sec = _to_float(it.get("key"))
+                    val = _to_float(it.get("value"))
+                    if sec is not None and val is not None:
+                        out_p.append({"sec": round(sec, 1), "pct": round(val * 100.0, 2)})
+                return out_p
+            progress_info = {
+                "jump_backward": _prog_pts(prog_raw.get("jump_backward")),
+                "jump_forward": _prog_pts(prog_raw.get("jump_forward")),
+                "retention": _prog_pts(prog_raw.get("retention") or prog_raw.get("play_retention") or prog_raw.get("current_item")),
+            }
+            # Comments list
+            cmt_raw = wd_map[did].get("comments") or {}
+            cmt_items = []
+            for ci in (cmt_raw.get("items") or []):
+                if not isinstance(ci, dict) or not str(ci.get("text") or "").strip():
+                    continue
+                cmt_items.append({
+                    "cid": str(ci.get("cid") or ""),
+                    "user": str(ci.get("user") or "匿名用户"),
+                    "text": str(ci.get("text") or "").strip(),
+                    "digg_count": _to_int(ci.get("digg_count"), 0),
+                    "reply_count": _to_int(ci.get("reply_count"), 0),
+                    "time": _fmt_ts_cst(ci.get("create_time"), "%m-%d %H:%M"),
+                    "ip_label": str(ci.get("ip_label") or ""),
+                    "is_author_digged": bool(ci.get("is_author_digged")),
+                })
+            comments_info = {
+                "total": _to_int(cmt_raw.get("total"), len(cmt_items)),
+                "items": cmt_items,
+            }
             dp = wd_map[did].get("portrait") or {}
             def _dy_ratio(arr, lbl_map=None, tgi_arr=None):
                 tgi_map = {}
@@ -801,6 +940,12 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                 "sources": ps_rows,
                 "search_keywords": search_kw,
                 "hourly_views": hourly_views,
+                "hourly_fans": hourly_fans,
+                "category_labels": cat_labels,
+                "compare_hour": _to_int(cmp_raw.get("compare_hour")) if cmp_raw.get("compare_hour") is not None else None,
+                "item_compare": compare_rows,
+                "progress_analysis": progress_info,
+                "comments": comments_info,
                 "portrait_full": dy_portrait,
                 "audience_topics": topics_pref,
                 "audience_prefs": aud_pref,
@@ -818,12 +963,12 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                 dy_acc["rise_fans_7d"] = net_7d
 
     wx_raw = plats.get("wechat_channels") or {}
-    if wx_raw.get("status") == "ok":
+    if wx_raw.get("status") == "ok" or wx_hist_details:
         wx_acc = acc.setdefault("wx", {})
         td = ((wx_raw.get("account") or {}).get("all_post_total_7d") or {}).get("totalData") or {}
         if td.get("follow") and wx_acc.get("rise_fans_7d") is None:
             wx_acc["rise_fans_7d"] = sum(_to_int(x, 0) for x in (td.get("follow") or []))
-        wx_pd_map = {str(k): val for k, val in (wx_raw.get("post_details") or {}).items() if isinstance(val, dict)}
+        wx_pd_map = {str(k): val for k, val in wx_hist_details.items() if isinstance(val, dict)}
         for v in videos:
             w_rep = v.get("wx")
             wid = str((v.get("platform_ids") or {}).get("wx") or "").strip()
@@ -852,12 +997,45 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
             for s in wx_srcs:
                 s["pct"] = round(s["browse"] / tot_b * 100.0, 1) if tot_b > 0 else 0.0
             wx_srcs.sort(key=lambda x: x["browse"], reverse=True)
+            # Parse fans vs non-fans split from dataByFanstype
+            fans_split = []
+            for fi, fobj in enumerate(sa.get("dataByFanstype") or []):
+                if not isinstance(fobj, dict):
+                    continue
+                ft_tabs = fobj.get("dataByTabtype") or []
+                all_tab = next((t for t in ft_tabs if isinstance(t, dict) and t.get("tabType") == 999), ft_tabs[0] if ft_tabs else None)
+                if not isinstance(all_tab, dict):
+                    continue
+                fdd = all_tab.get("data") or {}
+                ft_code = fobj.get("fansType")
+                ft_name = str(fobj.get("fansTypeName") or ({0: "非粉丝", 1: "粉丝", 2: "全部"}.get(ft_code) if ft_code is not None else ("粉丝" if fi == 1 else "非粉丝")))
+                fans_split.append({
+                    "label": ft_name,
+                    "browse": sum(_to_int(x, 0) for x in (fdd.get("browse") or [])),
+                    "heart_like": sum(_to_int(x, 0) for x in (fdd.get("like") or [])),
+                    "thumb_like": sum(_to_int(x, 0) for x in (fdd.get("fav") or [])),
+                    "forward": sum(_to_int(x, 0) for x in (fdd.get("forward") or [])),
+                    "comment": sum(_to_int(x, 0) for x in (fdd.get("comment") or [])),
+                    "follow": sum(_to_int(x, 0) for x in (fdd.get("posFollow") or fdd.get("follow") or [])),
+                    "unfollow": sum(_to_int(x, 0) for x in (fdd.get("negFollow") or [])),
+                    "danmaku": sum(_to_int(x, 0) for x in (fdd.get("bulletComment") or [])),
+                })
             lr = wpd.get("lost_rate") or {}
+            wx_curve = []
+            for l_it in (lr.get("items") or []):
+                if not isinstance(l_it, dict):
+                    continue
+                sec = _to_int(l_it.get("sec"), _to_int(l_it.get("second"), -1))
+                rv = _to_float(l_it.get("retainRate") if l_it.get("retainRate") is not None else l_it.get("retention"))
+                if sec >= 0 and rv is not None:
+                    wx_curve.append({"sec": sec, "pct": round(rv * 100.0 if rv <= 1.0 else rv, 1)})
             w_rep["extra"] = {
                 "video_len": _to_int(lr.get("videoLen")) if lr.get("videoLen") is not None else None,
                 "max_lost_sec": _to_int(lr.get("maxLostRateSec")) if lr.get("maxLostRateSec") is not None else None,
                 "total_browse": tot_b,
                 "sources": wx_srcs,
+                "fans_split": fans_split,
+                "retention_curve": wx_curve,
             }
 
     bili_raw = plats.get("bilibili") or {}

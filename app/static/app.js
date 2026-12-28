@@ -6755,12 +6755,19 @@ function renderLabPlatDy(cur, missInfo) {
   const pf = ex.portrait_full || {};
   const kwFrom = ex.search_keywords?.from || [];
   const kwInspire = ex.search_keywords?.inspire || [];
+  const catLabels = ex.category_labels || [];
+  const cmpRows = ex.item_compare || [];
+  const prog = ex.progress_analysis || {};
+  const backPts = (prog.jump_backward || []).filter(x => x.pct > 0).sort((a, b) => b.pct - a.pct).slice(0, 8);
+  const fwdPts = (prog.jump_forward || []).filter(x => x.pct > 0).sort((a, b) => b.pct - a.pct).slice(0, 8);
+  const cmts = ex.comments || { total: 0, items: [] };
 
   return `<div style="display:grid;gap:14px">
     <div class="card">
       <div class="card-head">
         <h3 class="card-title">${platLogo('dy', 'plat-logo-sm')}抖音独有指标</h3>
         <div class="lab-kv-strip">
+          ${catLabels.length ? `<span class="tag blue">${h(catLabels.join(' · '))}</span>` : ''}
           ${ex.duration_sec ? `<span class="tag">${ex.duration_sec}s</span>` : ''}
           ${ex.review_status ? `<span class="tag ${ex.review_status === '已过审' ? 'green' : 'amber'}">${h(ex.review_status)}</span>` : ''}
           ${dr.stale ? '<span class="tag amber">沿用缓存</span>' : ''}
@@ -6814,6 +6821,57 @@ function renderLabPlatDy(cur, missInfo) {
         ${ex.audience_search_kws?.length ? `<div><div class="card-note" style="margin-bottom:6px"><b>受众近期常搜词：</b></div><div class="lab-kw-list">${ex.audience_search_kws.map(sk => `<span class="tag blue">${h(sk.kw)} · ${compact(sk.cnt)}</span>`).join('')}</div></div>` : ''}
       </div>` : ''}
     </div>
+
+    ${cmpRows.length ? `<div class="card">
+      <div class="card-head">
+        <h3 class="card-title">内容分析 · 官方诊断对比（vs 近期历史均值）</h3>
+        <span class="card-note">${ex.compare_hour != null ? `发布 ${ex.compare_hour}h 同阶段对比 · ` : ''}${cmpRows.length} 项</span>
+      </div>
+      <div class="lab-tbl-wrap"><table class="lab-tbl">
+        <thead><tr><th>指标</th><th class="is-num">本期</th><th class="is-num">历史均值</th><th class="is-num">差值</th><th>官方诊断建议</th></tr></thead>
+        <tbody>${cmpRows.map(r => {
+          const isBad = r.affect_type === 1;
+          const dStr = r.diff_val != null ? `${r.diff_val > 0 ? '+' : ''}${r.diff_val}${h(r.unit)}` : '—';
+          return `<tr>
+            <td><b>${h(r.label)}</b></td>
+            <td class="is-num">${r.self_val != null ? `${r.self_val}${h(r.unit)}` : '—'}</td>
+            <td class="is-num" style="color:var(--muted)">${r.compare_val != null ? `${r.compare_val}${h(r.unit)}` : '—'}</td>
+            <td class="is-num"><span class="lab-delta ${isBad ? 'bad' : 'good'}">${dStr}</span></td>
+            <td style="font-size:var(--fs-xs);color:var(--ink-2)">${h(r.suggestion || '—')}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>
+    </div>` : ''}
+
+    ${(backPts.length || fwdPts.length) ? `<div class="card">
+      <div class="card-head"><h3 class="card-title">内容分析 · 进度拖动与回看热区</h3><span class="card-note">按视频秒数统计回看 / 快进占比</span></div>
+      <div class="lab-2col">
+        <div>
+          <div class="card-note" style="margin-bottom:6px"><b>回看热区（观众往回拖）：</b></div>
+          ${backPts.length ? `<div class="lab-kw-list">${backPts.map(pt => `<span class="tag green">${pt.sec}s · ${pt.pct}%</span>`).join('')}</div>` : '<span class="card-note">暂无明显回看</span>'}
+        </div>
+        <div>
+          <div class="card-note" style="margin-bottom:6px"><b>快进跳过（观众往后拖）：</b></div>
+          ${fwdPts.length ? `<div class="lab-kw-list">${fwdPts.map(pt => `<span class="tag amber">${pt.sec}s · ${pt.pct}%</span>`).join('')}</div>` : '<span class="card-note">暂无明显快进</span>'}
+        </div>
+      </div>
+    </div>` : ''}
+
+    <div class="card">
+      <div class="card-head">
+        <h3 class="card-title">评论明细</h3>
+        <span class="card-note">共 ${fmtNum(cmts.total || cmts.items?.length || 0)} 条${cmts.items?.length ? `（已展示 ${cmts.items.length} 条）` : ''}</span>
+      </div>
+      ${cmts.items?.length ? `<div style="display:grid;gap:8px">${cmts.items.map(c => `<div class="lab-tip-box" style="display:flex;flex-direction:column;gap:4px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:var(--fs-xs);color:var(--muted)">
+          <b style="color:var(--ink)">${h(c.user || '匿名用户')}</b>
+          ${c.ip_label ? `<span>${h(c.ip_label)}</span>` : ''}
+          ${c.time ? `<span>${h(c.time)}</span>` : ''}
+          <span style="margin-left:auto">赞 ${fmtNum(c.digg_count)} · 回复 ${fmtNum(c.reply_count)}${c.is_author_digged ? ' · 作者已赞' : ''}</span>
+        </div>
+        <div style="color:var(--ink);line-height:1.55">${h(c.text)}</div>
+      </div>`).join('')}</div>` : '<div class="lab-diag-empty">暂无评论或待采集补全</div>'}
+    </div>
   </div>`;
 }
 
@@ -6822,7 +6880,8 @@ function renderLabPlatWx(cur, missInfo) {
   if (!wr) return `<div class="card"><div class="lab-diag-empty">${h(missInfo.head)} · ${h(missInfo.sub)}</div></div>`;
   const ex = wr.extra || {};
   const srcs = ex.sources || [];
-  const curve = wr.detail?.retention_curve || [];
+  const fansSplit = ex.fans_split || [];
+  const curve = (wr.detail?.retention_curve?.length ? wr.detail.retention_curve : ex.retention_curve) || [];
   const maxLost = ex.max_lost_sec ?? wr.detail?.max_lost_sec;
 
   return `<div style="display:grid;gap:14px">
@@ -6860,6 +6919,23 @@ function renderLabPlatWx(cur, missInfo) {
         </table></div>` : '<div class="lab-diag-empty">暂无来源明细</div>'}
       </div>
     </div>
+
+    ${fansSplit.length ? `<div class="card">
+      <div class="card-head"><h3 class="card-title">内容分析 · 粉丝 vs 非粉丝分层</h3></div>
+      <div class="lab-tbl-wrap"><table class="lab-tbl">
+        <thead><tr><th>人群</th><th class="is-num">浏览</th><th class="is-num">小红心</th><th class="is-num">点赞</th><th class="is-num">转发</th><th class="is-num">评论</th><th class="is-num">关注/取关</th><th class="is-num">弹幕</th></tr></thead>
+        <tbody>${fansSplit.map(f => `<tr>
+          <td><b>${h(f.label)}</b></td>
+          <td class="is-num">${fmtNum(f.browse)}</td>
+          <td class="is-num">${fmtNum(f.heart_like)}</td>
+          <td class="is-num">${fmtNum(f.thumb_like)}</td>
+          <td class="is-num">${fmtNum(f.forward)}</td>
+          <td class="is-num">${fmtNum(f.comment)}</td>
+          <td class="is-num">+${fmtNum(f.follow)} / -${fmtNum(f.unfollow)}</td>
+          <td class="is-num">${fmtNum(f.danmaku)}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+    </div>` : ''}
   </div>`;
 }
 
