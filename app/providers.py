@@ -72,6 +72,18 @@ def get_note(payload):
     return note if isinstance(note, dict) else {}
 
 
+def delete_getnote(note_id, timeout=30):
+    """Move a temporary Get笔记 note created for extraction into trash."""
+    nid = str(note_id or "").strip()
+    if not nid:
+        return False, "empty_note_id"
+    try:
+        cli_json(["note", "delete", nid, "--yes"], timeout=timeout)
+        return True, ""
+    except ProviderError as e:
+        return False, str(e)
+
+
 def normalize_get(payload, original_url):
     note = get_note(payload)
     web = note.get("web_page") or {}
@@ -332,12 +344,14 @@ def collect(lib, url, provider="auto", existing_getnote_id=None, retry=False, ma
     checks = {"getnote": {"status": "not_requested"}, "tikhub": {"status": "not_requested"}}
     cached = bool(prior and prior.get("source_content") and not retry and not existing_getnote_id)
     if provider != "tikhub":
+        created_getnote_id = ""
         try:
             if cached:
                 record = dict(prior)
                 checks["getnote"] = {"status": "cached", "message": "沿用已保存原文，本次未重新请求"}
             else:
-                if existing_getnote_id or prior_getnote_id:
+                reusing_existing = bool(existing_getnote_id or (prior_getnote_id and not (prior or {}).get("getnote_deleted")))
+                if reusing_existing:
                     payload = cli_json(["note", str(existing_getnote_id or prior_getnote_id)])
                 else:
                     args = ["save", url]
@@ -352,6 +366,8 @@ def collect(lib, url, provider="auto", existing_getnote_id=None, retry=False, ma
                     if _GETNOTE_IDEMPOTENCY_SUPPORTED:
                         args += ["--idempotency-key", request_key]
                     payload = cli_json(args, timeout=240)
+                    saved_note = get_note(payload)
+                    created_getnote_id = str(saved_note.get("note_id") or saved_note.get("id") or "").strip()
                 note = get_note(payload)
                 note_id = note.get("note_id") or note.get("id")
                 if note_id and not note.get("web_page"):
@@ -363,6 +379,23 @@ def collect(lib, url, provider="auto", existing_getnote_id=None, retry=False, ma
         except ProviderError as e:
             issues.append(str(e))
             checks["getnote"] = service_check(lib, "getnote", "failed", str(e), original_available=False)
+        finally:
+            if created_getnote_id:
+                deleted, del_err = delete_getnote(created_getnote_id)
+                cleanup = {"deleted": deleted, "note_id": created_getnote_id}
+                if not deleted:
+                    cleanup["error"] = del_err
+                    issues.append(f"getnote_cleanup_failed：Get笔记临时条目（{created_getnote_id}）未删除：{del_err}")
+                checks["getnote"]["cleanup"] = cleanup
+                if record is not None:
+                    if deleted:
+                        record["getnote_id"] = ""
+                        record["deleted_getnote_id"] = created_getnote_id
+                        record["getnote_deleted"] = True
+                        record["getnote_deleted_at"] = now()
+                    else:
+                        record["getnote_id"] = created_getnote_id
+                        record["getnote_deleted"] = False
     if record:
         record.update(supplied)
     has_raw = bool(record and record.get("source_content", "").strip())

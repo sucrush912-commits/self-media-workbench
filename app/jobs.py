@@ -498,7 +498,10 @@ class Jobs:
             bili_partition=str(payload.get("bili_partition") or "人工智能"),
             bili_desc=str(payload.get("bili_desc") or ""),
             schedule_at=str(payload.get("schedule_at") or ""),
+            schedule_jitter=int(payload.get("schedule_jitter") or 0),
+            platform_schedules=payload.get("platform_schedules") if isinstance(payload.get("platform_schedules"), dict) else None,
             auto_submit=bool(payload.get("auto_submit", False)),
+            skip_scheduled=bool(payload.get("skip_scheduled", True)),
             progress_cb=lambda msg, pct=None: self.progress(task, msg, pct),
             force=bool(payload.get("force", False)),
         )

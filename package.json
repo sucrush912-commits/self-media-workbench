@@ -4,7 +4,7 @@
   "private": true,
   "description": "Helper scripts metadata for SelfMediaWorkbench collectors & publish prefill (zero runtime npm dependencies).",
   "scripts": {
-    "check": "node --check app/static/app.js && node --check app/publish_prefill.mjs && node --check collectors/collector_contract.mjs && node --check collectors/collect_metrics.mjs",
+    "check": "node --check app/static/app.js && node --check app/publish_prefill.mjs && node --check app/verify_scheduled.mjs && node --check collectors/collector_contract.mjs && node --check collectors/collect_metrics.mjs",
     "test": "node --test tests/test_collector_contract.mjs"
   },
   "license": "MIT"

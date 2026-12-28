@@ -518,8 +518,12 @@ let heroEpId = savedUI.heroEpId || '';
 let studioEpKey = savedUI.studioEpKey || '';
 let safeZoneOn = Boolean(savedUI.safeZoneOn);
 let coverSafeOn = savedUI.coverSafeOn === undefined ? true : Boolean(savedUI.coverSafeOn);
-let duelBatch = 0;
+let duelBatch = Math.max(0, Number(savedUI.duelBatch) || 0);
 let pushUI = null; // 四端预填进度：{folder, status:'running'|'done'|'failed', text, pct, error}
+let pubAutoSyncTimer = 0;
+let pubSettingsSaveTimer = 0;
+let pubMetaState = { status: 'synced', error: '', epKey: '', dirty: false }; // synced | dirty | saving | error
+let pubSchedDraft = null; // { epKey, enabled, date, baseTime, jitter, autoSubmit, forceReplace, declaration, enableOriginal, xhsAiNote, wxHideLocation, biliPartition, platforms:{xhs,dy,wx,bili}, rolled:{xhs,dy,wx,bili}, sig }
 let radarSub = ['gallery', 'creators', 'study'].includes(savedUI.radarSub) ? savedUI.radarSub : 'gallery';
 let radarScope = savedUI.radarScope || 'all';
 let activeBmId = savedUI.activeBmId || '';
@@ -618,7 +622,7 @@ function saveUIState() {
   try {
     localStorage.setItem('qc_wb_tab', tab);
     localStorage.setItem('qc_wb_ui_v1', JSON.stringify({
-      tab, heroEpId, studioEpKey, prepEpKey, safeZoneOn, coverSafeOn,
+      tab, heroEpId, studioEpKey, prepEpKey, safeZoneOn, coverSafeOn, duelBatch,
       radarSub, radarScope, activeBmId, activeTopicId, radarQuery, radarSort, radarView, radarPageSize, radarPage,
       studyScope, studyQuery, studySort, studyView, studyPageSize, studyPage,
       creatorScope, creatorQuery, creatorSort, creatorView, creatorPageSize, creatorPage,
@@ -764,17 +768,41 @@ async function watchPushTask(taskId, folder) {
     const res = t.result || {};
     const rows = Array.isArray(res.results) ? res.results : [];
     const schedCnt = rows.filter(r => r.status === 'scheduled').length;
-    const okCnt = rows.filter(r => r.status === 'scheduled' || r.status === 'ok' || r.status === 'warning').length;
-    const warnCnt = rows.filter(r => r.status === 'warning' || r.status === 'draft_exists' || r.status === 'login_required' || r.status === 'error').length;
+    const pureOkCnt = rows.filter(r => r.status === 'ok').length;
+    const errRows = rows.filter(r => r.status === 'error' || r.status === 'login_required');
+    const warnRows = rows.filter(r => r.status === 'warning' || r.status === 'draft_exists');
+    const goodCnt = schedCnt + pureOkCnt;
+    const hasProblem = errRows.length > 0 || warnRows.length > 0;
+    if (rows.length && goodCnt === 0) {
+      const detail = [...errRows, ...warnRows]
+        .map(r => `${r.label || r.platform}：${humanizePrefillMsg(String(r.message || r.status).slice(0, 120), '')}`)
+        .join('；');
+      pushUI = { ...pushUI, status: 'failed', pct: 0, error: detail || '各端均未成功，请核对' };
+      paintPush();
+      await loadState();
+      toast(`发布未成功（失败 ${errRows.length} · 待核 ${warnRows.length}）`, 6500, 'error');
+      return;
+    }
+    if (hasProblem) {
+      pushUI = null;
+      await loadState();
+      const parts = [];
+      if (schedCnt) parts.push(`定时 ${schedCnt}`);
+      if (pureOkCnt) parts.push(`已填 ${pureOkCnt}`);
+      if (errRows.length) parts.push(`失败 ${errRows.length}`);
+      if (warnRows.length) parts.push(`待核 ${warnRows.length}`);
+      toast(`部分完成：${parts.join(' · ')}`, 6000, errRows.length ? 'error' : undefined);
+      return;
+    }
     pushUI = { ...pushUI, status: 'done', pct: 100 };
     paintPush();
     await sleep(900);
     pushUI = null;
     await loadState();
     const summary = rows.length
-      ? (schedCnt === rows.length ? `已提交 ${schedCnt}/${rows.length} 端定时发布` : `已处理 ${okCnt}/${rows.length} 端（定时 ${schedCnt} 端）`)
+      ? (schedCnt === rows.length ? `已提交 ${schedCnt}/${rows.length} 端定时发布` : `已填齐 ${goodCnt}/${rows.length} 端`)
       : '处理完成';
-    toast(summary, warnCnt ? 5200 : 3800, warnCnt ? 'warn' : undefined);
+    toast(summary, 3800);
     return;
   }
   toast('预填仍在后台运行，稍后刷新查看', 5200);
@@ -2220,6 +2248,276 @@ function fmtSec(sec) {
 }
 
 /* ================= VIEW 2: 4-COLUMN REVIEW STUDIO ================= */
+function _pad2(n) { return String(n).padStart(2, '0'); }
+function _fmtDateYMD(d) { return `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())}`; }
+function _parseLocalDT(str) {
+  const m = String(str || '').replace('T', ' ').trim().match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/);
+  if (!m) return null;
+  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), 0, 0);
+  return Number.isFinite(dt.getTime()) ? dt : null;
+}
+function _fmtLocalDT(dt) { return `${_fmtDateYMD(dt)} ${_pad2(dt.getHours())}:${_pad2(dt.getMinutes())}`; }
+function _floor5Min(dt) {
+  const d = new Date(dt.getTime());
+  d.setMinutes(Math.floor(d.getMinutes() / 5) * 5, 0, 0);
+  return d;
+}
+function _pubSettingsSnapshot() {
+  const s = state?.settings || {};
+  const bt = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(String(s.publish_schedule_time || '')) ? String(s.publish_schedule_time) : '18:30';
+  const rawJ = Number(s.publish_schedule_jitter);
+  const jitter = Number.isFinite(rawJ) ? Math.max(0, Math.min(30, Math.round(rawJ))) : 5;
+  const decl = ['personal_opinion', 'ai_generated', 'none'].includes(String(s.publish_declaration || '')) ? String(s.publish_declaration) : 'personal_opinion';
+  return {
+    baseTime: bt,
+    jitter,
+    declaration: decl,
+    enableOriginal: s.publish_enable_original !== false,
+    xhsAiNote: s.publish_xhs_ai_note !== false,
+    wxHideLocation: s.publish_wx_hide_location !== false,
+    autoSubmit: s.publish_auto_submit !== false,
+    biliPartition: String(s.publish_bili_partition || '人工智能').trim() || '人工智能',
+  };
+}
+function _defaultPublishDate(baseTime, ep) {
+  const epSched = _parseLocalDT(ep?.scheduled_publish_at || '');
+  if (epSched && epSched.getTime() > Date.now() + 10 * 60 * 1000) return _fmtDateYMD(epSched);
+  const now = new Date();
+  const [hh, mm] = String(baseTime || '18:30').split(':').map(Number);
+  const todayTarget = new Date(now.getFullYear(), now.getMonth(), now.getDate(), Number.isFinite(hh) ? hh : 18, Number.isFinite(mm) ? mm : 30, 0, 0);
+  // 抖音要求距当前 ≥2 小时：今天基准时间不足 2h05m 自动顺延明天
+  if (todayTarget.getTime() < now.getTime() + 125 * 60 * 1000) {
+    const tmr = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    return _fmtDateYMD(tmr);
+  }
+  return _fmtDateYMD(now);
+}
+function _minDyScheduleDate(jitterMins = 0) {
+  // 留 5 分钟上传/填表缓冲，确保提单那一秒抖音仍满足 ≥2 小时
+  const base = new Date(Date.now() + 125 * 60 * 1000);
+  base.setSeconds(0, 0);
+  const j = Math.max(0, Math.min(30, Math.round(Number(jitterMins) || 0)));
+  if (j > 0) base.setMinutes(base.getMinutes() + Math.floor(Math.random() * (Math.min(j, 5) + 1)));
+  return base;
+}
+function _rollPlatformSchedules(dateStr, baseTime, jitter) {
+  const base = _parseLocalDT(`${dateStr} ${baseTime}`);
+  const out = { xhs: '', dy: '', wx: '', bili: '' };
+  const shifted = { xhs: false, dy: false, wx: false, bili: false };
+  if (!base) return { rolled: out, shifted };
+  const j = Math.max(0, Math.min(30, Math.round(Number(jitter) || 0)));
+  const defaults = { xhs: 2, dy: -1, wx: -1, bili: -5 };
+  const dyMinMs = Date.now() + 125 * 60 * 1000;
+  const used = new Set();
+  for (const pk of ['xhs', 'dy', 'wx', 'bili']) {
+    let dt = null;
+    if (j > 0) {
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const delta = Math.floor(Math.random() * (j * 2 + 1)) - j;
+        const cand = new Date(base.getTime() + delta * 60000);
+        const norm = pk === 'bili' ? _floor5Min(cand) : cand;
+        const key = _fmtLocalDT(norm);
+        dt = norm;
+        if (!used.has(key)) break;
+      }
+    } else {
+      const cand = new Date(base.getTime() + (defaults[pk] || 0) * 60000);
+      dt = pk === 'bili' ? _floor5Min(cand) : cand;
+    }
+    if (pk === 'dy' && dt.getTime() < dyMinMs) {
+      dt = _minDyScheduleDate(j);
+      shifted.dy = true;
+    }
+    const formatted = _fmtLocalDT(dt);
+    out[pk] = formatted;
+    used.add(formatted);
+  }
+  return { rolled: out, shifted };
+}
+const PUB_DRAFT_STORE_KEY = 'qc_wb_pub_draft_v1';
+function _loadPubDraftStore() {
+  try { return JSON.parse(localStorage.getItem(PUB_DRAFT_STORE_KEY) || '{}') || {}; } catch { return {}; }
+}
+function _savePubDraftSnapshot(d) {
+  if (!d || !d.epKey) return;
+  try {
+    const all = _loadPubDraftStore();
+    all[d.epKey] = {
+      enabled: Boolean(d.enabled),
+      date: d.date,
+      baseTime: d.baseTime,
+      jitter: d.jitter,
+      autoSubmit: Boolean(d.autoSubmit),
+      forceReplace: Boolean(d.forceReplace),
+      declaration: d.declaration,
+      enableOriginal: Boolean(d.enableOriginal),
+      xhsAiNote: Boolean(d.xhsAiNote),
+      wxHideLocation: Boolean(d.wxHideLocation),
+      biliPartition: d.biliPartition,
+      platforms: d.platforms,
+      rolled: d.rolled,
+      shifted: d.shifted,
+      sig: d.sig,
+      savedAt: Date.now(),
+    };
+    // 只保留最近 12 期的界面草稿，防膨胀
+    const keys = Object.keys(all);
+    if (keys.length > 12) {
+      keys.sort((a, b) => (all[b]?.savedAt || 0) - (all[a]?.savedAt || 0));
+      keys.slice(12).forEach(k => { delete all[k]; });
+    }
+    localStorage.setItem(PUB_DRAFT_STORE_KEY, JSON.stringify(all));
+  } catch {}
+}
+function ensurePubSchedDraft(ep, forceReroll = false) {
+  const epKey = ep ? `${ep.stage}:${ep.folder_name}` : '';
+  const cfg = _pubSettingsSnapshot();
+  if (!pubSchedDraft || pubSchedDraft.epKey !== epKey) {
+    const savedMap = _loadPubDraftStore();
+    const saved = epKey ? savedMap[epKey] : null;
+    const todayStr = _fmtDateYMD(new Date());
+    const validSavedDate = saved?.date && /^\d{4}-\d{2}-\d{2}$/.test(saved.date) && saved.date >= todayStr;
+    const date = validSavedDate ? saved.date : _defaultPublishDate(cfg.baseTime, ep);
+    const sig = `${date}|${cfg.baseTime}|${cfg.jitter}`;
+    let rolled = null;
+    let shifted = { xhs: false, dy: false, wx: false, bili: false };
+    if (!forceReroll && saved && saved.sig === sig && saved.rolled && typeof saved.rolled === 'object') {
+      rolled = { ...saved.rolled };
+      shifted = { ...(saved.shifted || shifted) };
+      // 读回后仅对尚未提交定时的抖音检查 <2h05m 安全顺延
+      const dyRec = ep?.prefill_platforms?.dy;
+      if (dyRec?.status !== 'scheduled') {
+        const dyDt = _parseLocalDT(rolled.dy || '');
+        if (!dyDt || dyDt.getTime() < Date.now() + 125 * 60 * 1000) {
+          rolled.dy = _fmtLocalDT(_minDyScheduleDate(cfg.jitter));
+          shifted.dy = true;
+        }
+      } else if (dyRec.scheduled_at) {
+        rolled.dy = String(dyRec.scheduled_at).replace('T', ' ').slice(0, 16);
+        shifted.dy = false;
+      }
+    } else {
+      const rolledRes = _rollPlatformSchedules(date, cfg.baseTime, cfg.jitter);
+      rolled = rolledRes.rolled;
+      shifted = rolledRes.shifted;
+    }
+    pubSchedDraft = {
+      epKey,
+      enabled: saved?.enabled !== undefined ? Boolean(saved.enabled) : true,
+      date,
+      baseTime: saved?.baseTime && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(saved.baseTime) ? saved.baseTime : cfg.baseTime,
+      jitter: Number.isFinite(Number(saved?.jitter)) ? Math.max(0, Math.min(30, Math.round(Number(saved.jitter)))) : cfg.jitter,
+      autoSubmit: saved?.autoSubmit !== undefined ? Boolean(saved.autoSubmit) : cfg.autoSubmit,
+      forceReplace: Boolean(saved?.forceReplace),
+      declaration: ['personal_opinion', 'ai_generated', 'none'].includes(saved?.declaration) ? saved.declaration : cfg.declaration,
+      enableOriginal: saved?.enableOriginal !== undefined ? Boolean(saved.enableOriginal) : cfg.enableOriginal,
+      xhsAiNote: saved?.xhsAiNote !== undefined ? Boolean(saved.xhsAiNote) : cfg.xhsAiNote,
+      wxHideLocation: saved?.wxHideLocation !== undefined ? Boolean(saved.wxHideLocation) : cfg.wxHideLocation,
+      biliPartition: saved?.biliPartition ? String(saved.biliPartition) : cfg.biliPartition,
+      platforms: (saved?.platforms && typeof saved.platforms === 'object')
+        ? { xhs: saved.platforms.xhs !== false, dy: saved.platforms.dy !== false, wx: saved.platforms.wx !== false, bili: saved.platforms.bili !== false }
+        : { xhs: true, dy: true, wx: true, bili: true },
+      rolled,
+      shifted,
+      sig,
+    };
+    _savePubDraftSnapshot(pubSchedDraft);
+    return pubSchedDraft;
+  }
+  const sig = `${pubSchedDraft.date}|${pubSchedDraft.baseTime}|${pubSchedDraft.jitter}`;
+  if (forceReroll || pubSchedDraft.sig !== sig) {
+    const rolledRes = _rollPlatformSchedules(pubSchedDraft.date, pubSchedDraft.baseTime, pubSchedDraft.jitter);
+    const pf = ep?.prefill_platforms || {};
+    for (const pk of ['xhs', 'dy', 'wx', 'bili']) {
+      if (pf[pk]?.status === 'scheduled' && pf[pk]?.scheduled_at) {
+        rolledRes.rolled[pk] = String(pf[pk].scheduled_at).replace('T', ' ').slice(0, 16);
+        rolledRes.shifted[pk] = false;
+      }
+    }
+    pubSchedDraft.rolled = rolledRes.rolled;
+    pubSchedDraft.shifted = rolledRes.shifted;
+    pubSchedDraft.sig = sig;
+    _savePubDraftSnapshot(pubSchedDraft);
+  }
+  return pubSchedDraft;
+}
+function persistPubSettingsPatch(patch, immediate = false) {
+  if (!state) return;
+  state.settings = { ...(state.settings || {}), ...patch };
+  clearTimeout(pubSettingsSaveTimer);
+  const run = async () => {
+    try {
+      const saved = await post('/api/settings', patch);
+      if (state && saved && typeof saved === 'object') {
+        state.settings = { ...(state.settings || {}), ...saved };
+      }
+    } catch (err) {
+      toast(`保存发布偏好失败：${err.message}`, 3200, 'error');
+    }
+  };
+  if (immediate) run();
+  else pubSettingsSaveTimer = setTimeout(run, 200);
+}
+function _topicSplitCounts(rawContent) {
+  const parsed = splitPubContent(rawContent);
+  const tags = String(parsed.hashtags || '').match(/#[^\s#]+/g) || [];
+  return { total: tags.length, xhsBili: Math.min(tags.length, 10), dyWx: Math.min(tags.length, 5) };
+}
+function _dyLeadTimeWarn(dtStr) {
+  const dt = _parseLocalDT(dtStr);
+  if (!dt) return false;
+  return dt.getTime() < Date.now() + 120 * 60 * 1000;
+}
+function _paintPubSchedTiles() {
+  if (!pubSchedDraft) return;
+  const grid = $('pubPlatGrid');
+  if (!grid) return;
+  const actEps = activeEpisodes();
+  const ep = actEps.find(x => `${x.stage}:${x.folder_name}` === pubSchedDraft.epKey) || actEps[0];
+  const pf = ep?.prefill_platforms || {};
+  const meta = [['xhs', '小红书'], ['dy', '抖音'], ['wx', '视频号'], ['bili', 'B站']];
+  grid.innerHTML = meta.map(([k, lbl]) => _pubPlatTileHtml(k, lbl, pubSchedDraft, pf[k])).join('');
+  const pushWrap = $('pushWrap');
+  if (pushWrap && ep) pushWrap.innerHTML = pushWrapHtml(ep);
+}
+function _pubPlatTileHtml(k, lbl, d, rec) {
+  const on = Boolean(d.platforms[k]);
+  const isScheduled = rec?.status === 'scheduled';
+  const lockedFull = isScheduled && rec?.scheduled_at ? String(rec.scheduled_at).replace('T', ' ').slice(0, 16) : '';
+  const full = lockedFull || d.rolled[k] || '';
+  const dyShifted = Boolean(!isScheduled && d.enabled && k === 'dy' && d.shifted?.dy);
+  const xhsDt = (!isScheduled && d.enabled && k === 'xhs') ? _parseLocalDT(full) : null;
+  const xhsPlatformShift = Boolean(xhsDt && xhsDt.getTime() < Date.now() + 65 * 60 * 1000);
+  const timeTxt = (isScheduled && lockedFull)
+    ? (lockedFull.slice(0, 10) !== d.date ? `${lockedFull.slice(5, 10)} ${lockedFull.slice(11, 16)}` : lockedFull.slice(11, 16))
+    : (d.enabled && full ? (dyShifted && full.slice(0, 10) !== d.date ? `次日 ${full.slice(11, 16)}` : full.slice(11, 16)) : '仅预填');
+  const stCls = rec ? (rec.status === 'scheduled' ? 'is-sched' : (rec.status === 'ok' ? 'is-ok' : (rec.status === 'warning' ? 'is-warn' : (rec.status === 'draft_exists' ? 'is-skip' : 'is-err')))) : '';
+  const stTxt = rec ? (rec.status === 'scheduled' ? '已定时' : (rec.status === 'ok' ? '已填' : (rec.status === 'warning' ? '待核' : (rec.status === 'draft_exists' ? '跳过' : (rec.status === 'login_required' ? '未登录' : '失败'))))) : '';
+  const tileCls = [
+    'pub-plat-tile',
+    on ? 'is-on' : 'is-off',
+    (!isScheduled && on && (dyShifted || xhsPlatformShift)) ? 'is-shifted' : '',
+    rec?.status === 'error' ? 'is-err' : '',
+  ].filter(Boolean).join(' ');
+  const tipParts = [
+    isScheduled && lockedFull ? `已定时 ${lockedFull}` : (d.enabled && full ? `预计 ${full}` : ''),
+    dyShifted ? '原定不足 2 小时，已自动顺延至当前 2 小时后' : '',
+    xhsPlatformShift ? '小红书定时不足 1 小时，平台会自动顺延约 1 小时' : '',
+    rec?.account ? `@${rec.account}` : '',
+    rec?.message ? humanizePrefillMsg(rec.message, lbl) : '',
+  ].filter(Boolean);
+  return `<div class="${tileCls}" data-plat-tile="${k}" title="${h(tipParts.join(' · '))}">
+    <div class="pub-plat-row1">
+      <label class="pub-plat-chk"><input type="checkbox" data-pub-plat="${k}" ${on ? 'checked' : ''}><span>${lbl}</span></label>
+      ${rec ? `<button type="button" class="pub-plat-st ${stCls}" data-action="retry-prefill-one" data-plat="${k}">${stTxt}</button>` : ''}
+    </div>
+    <div class="pub-plat-row2">
+      <span class="pub-plat-time">${h(timeTxt)}</span>
+      ${dyShifted ? '<span class="pub-shift-pill">已顺延</span>' : (xhsPlatformShift ? '<span class="pub-shift-pill">约1h顺延</span>' : '')}
+    </div>
+  </div>`;
+}
+
 function pushWrapHtml(ep) {
   const v = ep.assets?.video;
   const P = pushUI && pushUI.folder === ep.folder_name ? pushUI : null;
@@ -2230,9 +2528,31 @@ function pushWrapHtml(ep) {
     return `<button class="btn push-btn is-done" disabled><span class="pb-fill" style="width:100%"></span><span class="pb-txt">✓ 已完成</span></button>`;
   }
   if (P?.status === 'failed') {
-    return `<button class="btn push-btn is-failed" data-action="open-prefill">⚠ 提交失败 · 点击重试</button><div class="push-err">${h(P.error || '')}</div>`;
+    return `<button class="btn push-btn is-failed" data-action="start-prefill-direct">⚠ 提交失败 · 点击重试</button><div class="push-err">${h(P.error || '')}</div>`;
   }
-  return `<button class="btn push-btn" data-action="open-prefill" ${!v ? 'disabled' : ''}>${(ep.scheduled_publish_at || ep.prefill_at) ? '↻ 重新定时发布' : '一键定时发布'}</button>`;
+  const d = ensurePubSchedDraft(ep);
+  const pf = ep.prefill_platforms || {};
+  const selPlats = ['xhs', 'dy', 'wx', 'bili'].filter(k => d.platforms[k]);
+  const pendingPlats = selPlats.filter(k => pf[k]?.status !== 'scheduled');
+  const schedDoneCnt = selPlats.length - pendingPlats.length;
+  const hasPrev = Boolean(ep.scheduled_publish_at || ep.prefill_at);
+  let label = '';
+  let extraCls = '';
+  if (!d.enabled) {
+    label = `预填发布页（${selPlats.length} 端 · 不点发布）`;
+    extraCls = ' is-preview';
+  } else if (!d.autoSubmit) {
+    const cnt = pendingPlats.length || selPlats.length;
+    label = `预填定时（${cnt} 端 · 停在发布前）`;
+    extraCls = ' is-preview';
+  } else if (selPlats.length && pendingPlats.length === 0) {
+    label = `✓ 已全部定时（点此重发）`;
+  } else if (schedDoneCnt > 0 && pendingPlats.length > 0) {
+    label = `↻ 仅重试未完成（${pendingPlats.length} 端）`;
+  } else {
+    label = hasPrev ? `↻ 重新定时发布（${selPlats.length} 端）` : `一键定时发布（${selPlats.length} 端）`;
+  }
+  return `<button class="btn push-btn${extraCls}" data-action="start-prefill-direct" ${(!v || !selPlats.length) ? 'disabled' : ''}>${h(label)}</button>`;
 }
 
 function prefillStatusRowHtml(ep) {
@@ -2824,42 +3144,128 @@ function renderStudio() {
 
       <!-- Column 4: 4-Platform Publish Config -->
       <div class="studio-right">
-        <section class="card studio-col studio-pub-card">
-          <div class="stage-col-head">
-            <h3 class="card-title stage-col-title">四端发布配置</h3>
-            ${v ? `<span class="tag blue">${v.size_mb} MB · ${covCount}/2 封</span>` : '<span class="tag amber">待导出 MP4</span>'}
-          </div>
-          <div class="pub-fields">
-            <div class="copy-field">
-              <div class="cf-head">
-                <span class="copy-field-lbl">发布标题 · <b id="pubTitleLen" class="cf-len ${titleOver ? 'is-over' : ''}">${pubTitleVal.length}</b> / 20 字</span>
-                <button type="button" class="cf-copy" data-copy-input="pubTitleIn" title="复制标题">复制</button>
+        ${(() => {
+          const pd = ensurePubSchedDraft(ep);
+          const contentRaw = joinPubContent(ep.publish_body, ep.hashtags);
+          const tCnt = _topicSplitCounts(contentRaw);
+          const pfMap = ep.prefill_platforms || {};
+          const epKey = `${ep.stage}:${ep.folder_name}`;
+          const syncSt = (pubMetaState.epKey === epKey) ? pubMetaState.status : 'synced';
+          const syncTxt = syncSt === 'saving' ? '保存中…' : (syncSt === 'dirty' ? '待保存' : (syncSt === 'error' ? '同步失败 · 点重试' : '已自动同步'));
+          const syncCls = syncSt === 'error' ? 'is-err' : ((syncSt === 'saving' || syncSt === 'dirty') ? 'is-dirty' : 'is-synced');
+          return `<section class="card studio-col studio-pub-card">
+            <div class="stage-col-head">
+              <h3 class="card-title stage-col-title">四端发布配置</h3>
+              ${v ? `<span class="tag blue">${v.size_mb} MB · ${covCount}/2 封</span>` : '<span class="tag amber">待导出 MP4</span>'}
+            </div>
+            <div class="pub-body-scroll">
+              <div class="pub-fields">
+              <div class="copy-field">
+                <div class="cf-head">
+                  <span class="copy-field-lbl">发布标题 · <b id="pubTitleLen" class="cf-len ${titleOver ? 'is-over' : ''}">${pubTitleVal.length}</b> / 20</span>
+                  <button type="button" class="cf-copy" data-copy-input="pubTitleIn" title="复制标题">复制</button>
+                </div>
+                <input id="pubTitleIn" class="cf-input" value="${h(pubTitleVal)}" placeholder="输入四端发布标题（小红书建议 ≤ 20 字）">
               </div>
-              <input id="pubTitleIn" class="cf-input" value="${h(pubTitleVal)}" placeholder="输入四端发布标题（小红书建议 ≤ 20 字）">
-            </div>
-            <div class="copy-field is-grow">
-              <div class="cf-head">
-                <span class="copy-field-lbl">发布正文 / 话题</span>
-                <button type="button" class="cf-copy" data-copy-input="pubContentIn" title="复制正文与话题">复制</button>
+              <div class="copy-field is-compact">
+                <div class="cf-head">
+                  <span class="cf-head-left">
+                    <span class="copy-field-lbl">正文 / 话题</span>
+                    <span id="pubTagSplitMeta" class="cf-split-meta ${tCnt.total > 10 ? 'is-warn' : ''}">小红书·B站 ${tCnt.xhsBili}/10 · 抖·视 ${tCnt.dyWx}/5</span>
+                  </span>
+                  <button type="button" class="cf-copy" data-copy-input="pubContentIn" title="复制正文与话题">复制</button>
+                </div>
+                <textarea id="pubContentIn" class="cf-ta" placeholder="话题如 #AI工具 #效率神器；正文写上方">${h(contentRaw)}</textarea>
               </div>
-              <textarea id="pubContentIn" class="cf-ta" placeholder="直接填话题（如 #AI工具 #效率神器）；有正文时写在话题上方即可…">${h(joinPubContent(ep.publish_body, ep.hashtags))}</textarea>
             </div>
-          </div>
-          <div class="pub-foot">
-            <div class="pub-channel">
-              <span class="pub-channel-left">本地：<b id="pubSyncPlan">${h(ep.plan_file || '发布文案.md')}</b><em id="pubSyncState" class="sync-badge is-synced">已同步</em>${ep.scheduled_publish_at ? `<em class="pub-sched-pill">⏱ 定时 ${h(fmtPushTime(ep.scheduled_publish_at))} · 自动归档</em>` : (ep.prefill_at ? `<em class="pub-pushed-pill">✓ 已预填 ${h(fmtPushTime(ep.prefill_at))}</em>` : '')}</span>
+
+            <div class="pub-sched-card">
+              <div class="pub-sched-top">
+                <label class="pub-toggle-lbl"><input type="checkbox" id="pubSchedOn" ${pd.enabled ? 'checked' : ''}><span>定时发布</span></label>
+                <div class="pub-jitter-ctl">
+                  <select id="pubJitterSel" class="pub-jitter-sel" aria-label="随机波动分钟" ${pd.enabled ? '' : 'disabled'}>
+                    ${[0, 3, 5, 10, 15].map(n => `<option value="${n}" ${pd.jitter === n ? 'selected' : ''}>${n === 0 ? '固定错峰' : `±${n} 分钟`}</option>`).join('')}
+                  </select>
+                  <button type="button" class="pub-reroll-btn" id="pubRerollBtn" data-action="reroll-pub-sched" title="重新随机生成四端时间" ${pd.enabled ? '' : 'disabled'}>↻ 重随</button>
+                </div>
+              </div>
+              <div class="pub-sched-dt">
+                <input id="pubSchedDate" class="pub-mini-in" type="date" value="${h(pd.date)}" aria-label="发布日期" ${pd.enabled ? '' : 'disabled'}>
+                <button type="button" id="pubTimeBtn" class="pub-time-trigger" data-action="toggle-pub-time-pop" aria-label="基准时间" ${pd.enabled ? '' : 'disabled'}>
+                  <span id="pubTimeTxt">${h(pd.baseTime)}</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+                </button>
+              </div>
+              <div id="pubPlatGrid" class="pub-plat-grid">
+                ${[['xhs', '小红书'], ['dy', '抖音'], ['wx', '视频号'], ['bili', 'B站']].map(([k, lbl]) => _pubPlatTileHtml(k, lbl, pd, pfMap[k])).join('')}
+              </div>
+              <div class="pub-mode-seg" role="group" aria-label="提交方式">
+                <button type="button" class="pub-mode-btn is-preview ${!pd.autoSubmit ? 'is-active' : ''}" data-action="set-pub-submit-mode" data-auto-submit="0" ${pd.enabled ? '' : 'disabled'}>停在发布前（不点发布）</button>
+                <button type="button" class="pub-mode-btn ${pd.autoSubmit ? 'is-active' : ''}" data-action="set-pub-submit-mode" data-auto-submit="1" ${pd.enabled ? '' : 'disabled'}>自动提交定时</button>
+              </div>
             </div>
-            ${ep.auto_archive_last_error ? `<div class="push-err">自动归档异常：${h(ep.auto_archive_last_error)}</div>` : ''}
-            ${prefillStatusRowHtml(ep)}
-            <div class="studio-btn-row">
-              <button id="pubSyncBtn" class="btn" data-action="save-pub-meta">同步到本地</button>
-              <div id="pushWrap" class="push-wrap">${pushWrapHtml(ep)}</div>
+
+            <div class="pub-opts-card">
+              <div class="pub-opts-row">
+                <label class="pub-opt-field">
+                  <span class="pub-opt-lbl">内容声明</span>
+                  <select id="pubDeclSel" class="pub-mini-in">
+                    <option value="personal_opinion" ${pd.declaration === 'personal_opinion' ? 'selected' : ''}>个人观点 / 仅供参考</option>
+                    <option value="ai_generated" ${pd.declaration === 'ai_generated' ? 'selected' : ''}>含 AI 生成内容</option>
+                    <option value="none" ${pd.declaration === 'none' ? 'selected' : ''}>不自动选</option>
+                  </select>
+                </label>
+                <label class="pub-opt-field">
+                  <span class="pub-opt-lbl">B站分区</span>
+                  <input id="pubBiliPart" class="pub-mini-in" value="${h(pd.biliPartition)}" placeholder="人工智能">
+                </label>
+              </div>
+              <div class="pub-chip-toggles">
+                <label class="pub-chip-tog ${pd.enableOriginal ? 'is-on' : ''}"><input type="checkbox" id="pubOptOrig" ${pd.enableOriginal ? 'checked' : ''}>原创</label>
+                <label class="pub-chip-tog ${pd.xhsAiNote ? 'is-on' : ''}"><input type="checkbox" id="pubOptXhsAi" ${pd.xhsAiNote ? 'checked' : ''}>AI合成</label>
+                <label class="pub-chip-tog ${pd.wxHideLocation ? 'is-on' : ''}"><input type="checkbox" id="pubOptWxNoLoc" ${pd.wxHideLocation ? 'checked' : ''}>隐位置</label>
+                <label class="pub-chip-tog ${pd.forceReplace ? 'is-on' : ''}"><input type="checkbox" id="pubOptForceReplace" ${pd.forceReplace ? 'checked' : ''}>覆写草稿</label>
+              </div>
             </div>
-            ${isReady
-              ? `<button class="btn btn-green" style="width:100%" data-action="open-archive">✓ 我已发布 · 更新为已发布</button>`
-              : `<button class="btn btn-accent" style="width:100%" data-action="approve-episode" ${!v ? 'disabled' : ''}>✓ 审核通过 · 转入待发布</button>`}
-          </div>
-        </section>
+            </div>
+
+            <div class="pub-foot">
+              <div class="pub-channel">
+                <span class="pub-channel-left"><b id="pubSyncPlan">${h(ep.plan_file || '发布文案.md')}</b><button type="button" id="pubSyncState" class="sync-badge ${syncCls}" data-action="save-pub-meta" title="${h(pubMetaState.error || '改动已自动同步，点击可立即强刷')}">${syncTxt}</button></span>
+                ${(() => {
+                  const pfEntries = ['xhs', 'dy', 'wx', 'bili'].map(k => pfMap[k]).filter(Boolean);
+                  const sCnt = pfEntries.filter(r => r.status === 'scheduled').length;
+                  const oCnt = pfEntries.filter(r => r.status === 'ok').length;
+                  const eCnt = pfEntries.filter(r => r.status === 'error' || r.status === 'login_required').length;
+                  const wCnt = pfEntries.filter(r => r.status === 'warning' || r.status === 'draft_exists').length;
+                  const hasIssues = eCnt > 0 || wCnt > 0;
+                  const hasAnyRec = pfEntries.length > 0 || Boolean(ep.prefill_at);
+                  const recheckBtn = hasAnyRec
+                    ? `<button type="button" class="pub-reroll-btn" data-action="verify-scheduled" title="只读查后台作品列表核实是否已定时（绝不新建）">复核</button>`
+                    : '';
+                  if (hasIssues) {
+                    const txt = sCnt > 0
+                      ? `成功 ${sCnt} · ${eCnt ? `失败 ${eCnt}` : `待核 ${wCnt}`}`
+                      : (eCnt > 0 ? `失败 ${eCnt}${wCnt ? ` · 待核 ${wCnt}` : ''}` : `待核 ${wCnt} 端`);
+                    return `<span style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0">${recheckBtn}<button type="button" id="pubErrPopBtn" class="pub-err-pop-btn ${eCnt === 0 ? 'is-warn' : ''}" data-action="toggle-pub-err-pop" title="点击查看各端报错与重试">${txt} ▾</button></span>`;
+                  }
+                  if (ep.scheduled_publish_at) return `<span style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0">${recheckBtn}<em class="pub-sched-pill">⏱ ${h(fmtPushTime(ep.scheduled_publish_at))}</em></span>`;
+                  if (oCnt > 0) return `<span style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0">${recheckBtn}<em class="pub-pushed-pill">✓ 已填齐</em></span>`;
+                  return ep.prefill_at ? `<span style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0">${recheckBtn}<em class="pub-pushed-pill">✓ 已预填 ${h(fmtPushTime(ep.prefill_at))}</em></span>` : '';
+                })()}
+              </div>
+              ${ep.auto_archive_last_error ? `<div class="push-err">自动归档异常：${h(ep.auto_archive_last_error)}</div>` : ''}
+              <div class="studio-btn-row">
+                <div id="pushWrap" class="push-wrap">${pushWrapHtml(ep)}</div>
+              </div>
+              <div class="studio-sub-actions">
+                ${isReady
+                  ? `<button class="btn btn-sm btn-green" style="width:100%" data-action="open-archive">✓ 我已发布 · 更新为已发布</button>`
+                  : `<button class="btn btn-sm" style="width:100%" data-action="approve-episode" ${!v ? 'disabled' : ''}>仅转入待发布</button>`}
+              </div>
+            </div>
+          </section>`;
+        })()}
       </div>
     </div>
   </div>`;
@@ -5626,7 +6032,9 @@ function renderEpisodeCompare(subNav, ctxs) {
         <div class="cmp-acts">
           ${ep.video_url ? (() => { const myDur = getCachedEpDurText(ep.video_url); return `<span class="cmp-dur-pill" data-ep-dur="${h(ep.video_url)}" title="成片时长" style="${myDur ? '' : 'display:none'}">${h(myDur)}</span><button type="button" class="btn btn-sm is-play" data-cmp-play-my="${h(epKey)}">▶ 播成片</button>`; })() : ''}
           <button type="button" class="btn btn-sm" data-cmp-link-bm="${h(ep.video_id)}">+ 关联</button>
-          ${ep.stage === 'published' ? `<button type="button" class="btn btn-sm" data-jump-lab="${h(ep.video_id)}">数据 ›</button>` : ''}
+          ${ep.stage === 'published'
+            ? `<button type="button" class="btn btn-sm" data-jump-lab="${h(ep.video_id)}">数据 ›</button>`
+            : `<button type="button" class="btn btn-sm" data-jump-studio="${h(epKey)}">审批 ›</button>`}
           ${canDelete ? `<button type="button" class="btn btn-sm del-btn" data-delete-empty-ep="${h(ep.folder_name)}" data-stage="${h(ep.stage)}" data-vid="${h(ep.video_id)}">删除</button>` : ''}
         </div>
       </div>
@@ -8895,14 +9303,271 @@ function closeVideoModal() {
   }
 }
 
-function markPubMetaDirty(dirty) {
-  const badge = $('pubSyncState');
-  const btn = $('pubSyncBtn');
-  if (badge) {
-    badge.className = `sync-badge ${dirty ? 'is-dirty' : 'is-synced'}`;
-    badge.textContent = dirty ? '未同步' : '已同步';
+function humanizePrefillMsg(raw, label = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/setInputFiles|matched 0 elements/i.test(s) && /upload|file|video/i.test(s)) {
+    return `${label ? `${label}` : ''}发布页未加载出视频上传框，请重试`;
   }
-  if (btn) btn.className = `btn ${dirty ? 'btn-dark' : ''}`;
+  if (/page\.goto.*timed out/i.test(s)) {
+    return `${label ? `${label}` : ''}发布页打开超时，请检查网络后重试`;
+  }
+  if (/intercepts pointer events/i.test(s)) {
+    return '页面有弹窗或底栏挡住输入框，未能点中';
+  }
+  if (/focus or selection is outside/i.test(s)) {
+    return '未能点中标题输入框，请重试';
+  }
+  if (/waitForFileChooser.*timed out/i.test(s)) {
+    return '没能打开文件选择框，请重试';
+  }
+  if (/timed out/i.test(s)) {
+    return '页面响应超时，请重试';
+  }
+  return s;
+}
+
+function _closePubErrPop() {
+  const pop = $('pubErrPop');
+  if (pop) pop.remove();
+}
+function _openPubErrPop(ep) {
+  if ($('pubErrPop')) return _closePubErrPop();
+  const btn = $('pubErrPopBtn');
+  if (!btn || !ep) return;
+  const pfMap = ep.prefill_platforms || {};
+  const issues = [['xhs', '小红书'], ['dy', '抖音'], ['wx', '视频号'], ['bili', 'B站']]
+    .map(([k, lbl]) => ({ k, lbl, r: pfMap[k] }))
+    .filter(({ r }) => r && (r.status === 'error' || r.status === 'login_required' || r.status === 'warning' || r.status === 'draft_exists'));
+  if (!issues.length) return;
+  const pop = document.createElement('div');
+  pop.id = 'pubErrPop';
+  pop.className = 'pub-err-popover';
+  pop.innerHTML = `
+    <div class="pub-err-pop-head">
+      <span>各端异常详情（${issues.length} 端）</span>
+      <button type="button" class="pub-err-pop-close" data-action="close-pub-err-pop">关闭</button>
+    </div>
+    <div class="pub-err-list">
+      ${issues.map(({ k, lbl, r }) => {
+        const isWarn = r.status === 'warning' || r.status === 'draft_exists';
+        const stLbl = r.status === 'warning' ? '待核' : (r.status === 'draft_exists' ? '跳过' : (r.status === 'login_required' ? '未登录' : '失败'));
+        const rawMsg = String(r.message || (Array.isArray(r.warnings) ? r.warnings.join('；') : '') || r.status).trim();
+        const msg = humanizePrefillMsg(rawMsg, lbl);
+        return `<button type="button" class="pub-err-row ${isWarn ? 'is-warn' : ''}" data-action="retry-prefill-one" data-plat="${k}" title="${h(rawMsg)}">
+          <span class="pub-err-row-top"><span>${lbl} · ${stLbl}</span><span class="pub-err-row-act">单独重试</span></span>
+          <span>${h(msg)}</span>
+        </button>`;
+      }).join('')}
+    </div>`;
+  document.body.appendChild(pop);
+  const r = btn.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const popW = popRect.width || 320;
+  const popH = popRect.height || 180;
+  const left = Math.max(10, Math.min(window.innerWidth - popW - 10, r.right - popW));
+  const openUp = r.top > popH + 14;
+  pop.style.left = `${left}px`;
+  pop.style.top = `${openUp ? r.top - popH - 8 : Math.min(window.innerHeight - popH - 10, r.bottom + 8)}px`;
+}
+
+function _closePubTimePop() {
+  const pop = $('pubTimePop');
+  if (pop) pop.remove();
+  const btn = $('pubTimeBtn');
+  if (btn) btn.classList.remove('is-open');
+}
+function _openPubTimePop() {
+  if ($('pubTimePop')) return _closePubTimePop();
+  const btn = $('pubTimeBtn');
+  if (!btn || btn.disabled || !pubSchedDraft) return;
+  const [curH, curM] = String(pubSchedDraft.baseTime || '18:30').split(':');
+  const pop = document.createElement('div');
+  pop.id = 'pubTimePop';
+  pop.className = 'pub-time-pop';
+  pop.innerHTML = `
+    <div class="pub-time-col" data-pt-col="h">
+      ${Array.from({ length: 24 }, (_, i) => {
+        const s = _pad2(i);
+        return `<button type="button" class="pub-time-opt ${s === curH ? 'is-active' : ''}" data-pt-h="${s}">${s}</button>`;
+      }).join('')}
+    </div>
+    <div class="pub-time-col" data-pt-col="m">
+      ${Array.from({ length: 60 }, (_, i) => {
+        const s = _pad2(i);
+        return `<button type="button" class="pub-time-opt ${s === curM ? 'is-active' : ''}" data-pt-m="${s}">${s}</button>`;
+      }).join('')}
+    </div>`;
+  document.body.appendChild(pop);
+  const r = btn.getBoundingClientRect();
+  const popH = 214;
+  const popW = 140;
+  const left = Math.max(8, Math.min(window.innerWidth - popW - 8, r.right - popW));
+  const openUp = (window.innerHeight - r.bottom < popH + 12) && (r.top > popH + 12);
+  pop.style.left = `${left}px`;
+  pop.style.top = `${openUp ? r.top - popH - 6 : r.bottom + 6}px`;
+  btn.classList.add('is-open');
+  pop.querySelector('[data-pt-col="h"] .is-active')?.scrollIntoView({ block: 'center' });
+  pop.querySelector('[data-pt-col="m"] .is-active')?.scrollIntoView({ block: 'center' });
+}
+
+function _paintPubSyncBadge(status, epKey = '', errMsg = '') {
+  pubMetaState = {
+    status,
+    epKey: epKey || pubMetaState.epKey,
+    dirty: status === 'dirty' || status === 'saving' || status === 'error',
+    error: errMsg || '',
+  };
+  const badge = $('pubSyncState');
+  if (!badge) return;
+  if (status === 'saving') {
+    badge.className = 'sync-badge is-dirty';
+    badge.textContent = '保存中…';
+    badge.title = '正在自动同步到本地文档';
+  } else if (status === 'dirty') {
+    badge.className = 'sync-badge is-dirty';
+    badge.textContent = '待保存';
+    badge.title = '即将自动同步到本地文档';
+  } else if (status === 'error') {
+    badge.className = 'sync-badge is-err';
+    badge.textContent = '同步失败 · 点重试';
+    badge.title = errMsg || '自动同步失败，点击重试';
+  } else {
+    badge.className = 'sync-badge is-synced';
+    badge.textContent = '已自动同步';
+    badge.title = '改动已自动同步到本地，点击可立即强刷';
+  }
+}
+
+function markPubMetaDirty(dirty) {
+  _paintPubSyncBadge(dirty ? 'dirty' : 'synced');
+}
+
+async function flushPubMetaSync({ skipPrediction = true, force = false } = {}) {
+  clearTimeout(pubAutoSyncTimer);
+  const actEps = activeEpisodes();
+  const ep = actEps.find(x => `${x.stage}:${x.folder_name}` === studioEpKey) || actEps[0];
+  if (!ep) return null;
+  const epKey = `${ep.stage}:${ep.folder_name}`;
+  if (!force && (!pubMetaState.dirty || pubMetaState.epKey !== epKey)) return null;
+  const titleEl = $('pubTitleIn');
+  const contentEl = $('pubContentIn');
+  const covInEl = $('covTitleIn');
+  if (!titleEl && !contentEl && !covInEl) return null;
+  const pubTitle = (titleEl ? titleEl.value : (ep.publish_title || ep.short_title || '')).trim();
+  if (!pubTitle) {
+    _paintPubSyncBadge('error', epKey, '发布标题不能为空');
+    return null;
+  }
+  const { body: pubBody, hashtags: pubTags } = contentEl
+    ? splitPubContent(contentEl.value)
+    : { body: ep.publish_body || '', hashtags: ep.hashtags || '' };
+  const payload = {
+    stage: ep.stage,
+    folder_name: ep.folder_name,
+    title: pubTitle,
+    body: pubBody,
+    hashtags: pubTags,
+    skip_prediction: Boolean(skipPrediction),
+  };
+  if (covInEl) payload.cover_title = covInEl.value;
+  _paintPubSyncBadge('saving', epKey);
+  try {
+    const res = await post('/api/pipeline/save-meta', payload);
+    ep.publish_title = res.publish_title || pubTitle;
+    ep.publish_body = res.publish_body ?? pubBody;
+    ep.hashtags = res.hashtags ?? pubTags;
+    if (covInEl && res.cover_title !== undefined) ep.cover_title = res.cover_title;
+    ep.plan_file = res.plan_file || ep.plan_file;
+    if ($('pubSyncPlan')) $('pubSyncPlan').textContent = ep.plan_file || '发布文案.md';
+    _paintPubSyncBadge('synced', epKey);
+    return res;
+  } catch (err) {
+    _paintPubSyncBadge('error', epKey, err.message);
+    throw err;
+  }
+}
+
+function schedulePubMetaAutoSync() {
+  const actEps = activeEpisodes();
+  const ep = actEps.find(x => `${x.stage}:${x.folder_name}` === studioEpKey) || actEps[0];
+  if (!ep) return;
+  const epKey = `${ep.stage}:${ep.folder_name}`;
+  _paintPubSyncBadge('dirty', epKey);
+  clearTimeout(pubAutoSyncTimer);
+  pubAutoSyncTimer = setTimeout(() => {
+    flushPubMetaSync({ skipPrediction: true }).catch(() => {});
+  }, 650);
+}
+
+async function _executePrefillTask(curEp, opts) {
+  const parsedPub = $('pubContentIn')
+    ? splitPubContent($('pubContentIn').value)
+    : { body: curEp.publish_body || '', hashtags: curEp.hashtags || '' };
+  const pubTitle = $('pubTitleIn')?.value?.trim() || curEp.publish_title || curEp.short_title;
+  const pubBody = parsedPub.body;
+  const pubTags = parsedPub.hashtags || curEp.hashtags || '';
+  pushUI = { folder: curEp.folder_name, status: 'running', text: '正在保存文案…', pct: 4 };
+  paintPush();
+  try {
+    clearTimeout(pubAutoSyncTimer);
+    if (pubTitle) {
+      const synced = await post('/api/pipeline/save-meta', {
+        stage: curEp.stage,
+        folder_name: curEp.folder_name,
+        title: pubTitle,
+        body: pubBody,
+        hashtags: pubTags,
+        skip_prediction: true,
+      });
+      curEp.publish_title = synced.publish_title || pubTitle;
+      curEp.publish_body = synced.publish_body ?? pubBody;
+      curEp.hashtags = synced.hashtags ?? pubTags;
+      curEp.plan_file = synced.plan_file || curEp.plan_file;
+      if ($('pubSyncPlan')) $('pubSyncPlan').textContent = curEp.plan_file || '发布文案.md';
+      _paintPubSyncBadge('synced', `${curEp.stage}:${curEp.folder_name}`);
+    }
+    pushUI.text = '正在提交预填任务…';
+    paintPush();
+    const pfBody = {
+      stage: curEp.stage,
+      folder_name: curEp.folder_name,
+      title: pubTitle,
+      body: pubBody,
+      hashtags: pubTags,
+      platforms: opts.plats,
+      force_replace: Boolean(opts.forceReplace),
+      declaration: opts.declaration || 'personal_opinion',
+      xhs_ai_note: opts.xhsAiNote !== false,
+      enable_original: opts.enableOriginal !== false,
+      wx_hide_location: opts.wxHideLocation !== false,
+      bili_partition: opts.biliPartition || '人工智能',
+      bili_desc: opts.biliDesc || '',
+      schedule_at: opts.scheduleAt || '',
+      schedule_jitter: Number(opts.scheduleJitter || 0),
+      platform_schedules: opts.platformSchedules || {},
+      auto_submit: Boolean(opts.autoSubmit),
+      skip_scheduled: opts.skipScheduled !== false,
+    };
+    let res;
+    try {
+      res = await post('/api/pipeline/prefill-platforms', pfBody);
+    } catch (e) {
+      if (!e.canForce) throw e;
+      const ok = await showConfirm({
+        title: '检测到 5 分钟内刚修改过文件',
+        message: `${e.message}\n\n未检测到 ChatCut 占用。确认继续预填？`,
+        confirmText: '继续预填',
+      });
+      if (!ok) { pushUI = null; paintPush(); return; }
+      res = await post('/api/pipeline/prefill-platforms', { ...pfBody, force: true });
+    }
+    await watchPushTask(res.task_id, curEp.folder_name);
+  } catch (err) {
+    pushUI = { folder: curEp.folder_name, status: 'failed', text: '', pct: 0, error: err.message };
+    paintPush();
+    toast(`预填失败：${err.message}`, 6000, 'error');
+  }
 }
 
 async function uploadBenchmarkFile(file, topicId) {
@@ -9068,8 +9733,43 @@ document.addEventListener('click', async e => {
     lb.showModal();
     return;
   }
+  const ptOpt = e.target.closest('[data-pt-h], [data-pt-m]');
+  if (ptOpt && pubSchedDraft) {
+    const [curH, curM] = String(pubSchedDraft.baseTime || '18:30').split(':');
+    const nextH = ptOpt.dataset.ptH ?? curH;
+    const nextM = ptOpt.dataset.ptM ?? curM;
+    const nextTime = `${nextH}:${nextM}`;
+    if (/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(nextTime)) {
+      pubSchedDraft.baseTime = nextTime;
+      if ($('pubTimeTxt')) $('pubTimeTxt').textContent = nextTime;
+      const col = ptOpt.closest('.pub-time-col');
+      col?.querySelectorAll('.pub-time-opt').forEach(el => el.classList.toggle('is-active', el === ptOpt));
+      const actEps = activeEpisodes();
+      const curEp = actEps.find(x => `${x.stage}:${x.folder_name}` === pubSchedDraft.epKey) || actEps[0];
+      ensurePubSchedDraft(curEp, true);
+      _paintPubSchedTiles();
+      persistPubSettingsPatch({ publish_schedule_time: nextTime }, true);
+    }
+    return;
+  }
+  if ($('pubErrPop') && !e.target.closest('#pubErrPop') && !e.target.closest('#pubErrPopBtn')) {
+    _closePubErrPop();
+  }
+  if ($('pubTimePop') && !e.target.closest('#pubTimePop') && !e.target.closest('#pubTimeBtn')) {
+    _closePubTimePop();
+  }
+  const platTile = e.target.closest('[data-plat-tile]');
+  if (platTile && !e.target.closest('input') && !e.target.closest('label') && !e.target.closest('button')) {
+    const cb = platTile.querySelector('input[data-pub-plat]');
+    if (cb) {
+      cb.checked = !cb.checked;
+      cb.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return;
+  }
   const jumpStudio = e.target.closest('[data-jump-studio]');
   if (jumpStudio) {
+    if (pubMetaState.dirty) await flushPubMetaSync({ skipPrediction: true }).catch(() => {});
     if (jumpStudio.dataset.jumpStudio) studioEpKey = jumpStudio.dataset.jumpStudio;
     return switchTab('studio');
   }
@@ -9197,8 +9897,13 @@ document.addEventListener('click', async e => {
       return;
     }
     if (btn.dataset.tab) { return switchTab(btn.dataset.tab); }
-    if (btn.dataset.heroEp) { heroEpId = btn.dataset.heroEp; return render(); }
-    if (btn.dataset.studioEp) { studioEpKey = btn.dataset.studioEp; return render(); }
+    if (btn.dataset.heroEp) { heroEpId = btn.dataset.heroEp; saveUIState(); return render(); }
+    if (btn.dataset.studioEp) {
+      if (pubMetaState.dirty) await flushPubMetaSync({ skipPrediction: true }).catch(() => {});
+      studioEpKey = btn.dataset.studioEp;
+      saveUIState();
+      return render();
+    }
     if (btn.dataset.rsub) { radarSub = btn.dataset.rsub; return render(); }
     if (btn.dataset.impTarget) {
       impTargetManual = true;
@@ -9959,7 +10664,7 @@ document.addEventListener('click', async e => {
       case 'close-video-dlg': return closeVideoModal();
       case 'close-lightbox': $('lightbox').close(); return;
       case 'close-modal': $('modal').close(); return;
-      case 'toggle-poster': posterTheme = posterTheme === 'light' ? 'dark' : 'light'; return render();
+      case 'toggle-poster': posterTheme = posterTheme === 'light' ? 'dark' : 'light'; saveUIState(); return render();
       case 'toggle-safe': {
         safeZoneOn = !safeZoneOn;
         saveUIState();
@@ -10003,7 +10708,7 @@ document.addEventListener('click', async e => {
         markPubMetaDirty(false);
         return toast(`封面文案已定稿并写入 ${curEp.plan_file || '策划方案.md'}`);
       }
-      case 'swap-rival': duelBatch += 1; return render();
+      case 'swap-rival': duelBatch += 1; saveUIState(); return render();
       case 'open-import': return showImportModal();
       case 'scroll-top':
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -10088,98 +10793,168 @@ document.addEventListener('click', async e => {
         showCollectModal(state?.dashboard?.collected_at || '');
         return;
       }
+      case 'verify-scheduled': {
+        if (!curEp) return;
+        const pfMap = curEp.prefill_platforms || {};
+        const onlyPlat = btn.dataset.plat || '';
+        const targets = onlyPlat
+          ? [onlyPlat]
+          : ['xhs', 'dy', 'wx', 'bili'].filter(k => pfMap[k]?.status !== 'scheduled');
+        const list = targets.length ? targets : ['xhs', 'dy', 'wx', 'bili'];
+        btn.disabled = true;
+        const oldTxt = btn.textContent;
+        btn.textContent = '复核中…';
+        try {
+          const pubTitle = $('pubTitleIn')?.value?.trim() || curEp.publish_title || curEp.short_title;
+          const res = await post('/api/pipeline/verify-scheduled', {
+            stage: curEp.stage,
+            folder_name: curEp.folder_name,
+            title: pubTitle,
+            platforms: list,
+          });
+          const hit = Number(res?.synced_count || 0);
+          if (hit > 0) {
+            if (res?.folder_name) studioEpKey = `ready:${res.folder_name}`;
+            if ($('modal')?.open) $('modal').close();
+            await loadState();
+            toast(`✓ 已从后台核实并同步 ${hit} 端为「已定时」`, 4200);
+          } else {
+            await loadState();
+            const detail = (res?.results || []).map(r => `${r.label}：${r.found ? '已找到但未确认定时' : '未查到'}`).join(' · ');
+            toast(`暂未核实到新定时（${detail || '可继续预填'}）`, 5200);
+          }
+        } catch (err) {
+          toast(`复核失败：${err.message}`, 4800, 'error');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = oldTxt;
+        }
+        return;
+      }
+      case 'set-pub-submit-mode': {
+        if (!curEp || !pubSchedDraft) return;
+        const on = btn.dataset.autoSubmit === '1';
+        pubSchedDraft.autoSubmit = on;
+        _savePubDraftSnapshot(pubSchedDraft);
+        persistPubSettingsPatch({ publish_auto_submit: on }, true);
+        document.querySelectorAll('[data-action="set-pub-submit-mode"]').forEach(el => {
+          el.classList.toggle('is-active', (el.dataset.autoSubmit === '1') === on);
+        });
+        paintPush();
+        return;
+      }
+      case 'toggle-pub-err-pop':
+        _openPubErrPop(curEp);
+        return;
+      case 'close-pub-err-pop':
+        _closePubErrPop();
+        return;
+      case 'toggle-pub-time-pop':
+        _openPubTimePop();
+        return;
+      case 'reroll-pub-sched': {
+        if (!curEp) return;
+        ensurePubSchedDraft(curEp, true);
+        _paintPubSchedTiles();
+        return toast('已重新随机生成四端发布时间');
+      }
+      case 'start-prefill-direct':
       case 'open-prefill': {
         if (!curEp) return;
         if (pushUI?.status === 'running') return toast('正在预填中，请稍候…');
-        const _now = new Date();
-        const todayStr = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
-        const defSched = `${todayStr}T18:30`;
-        openModal(`
-          <div class="modal-head"><h3>预填发布页 · ${h(curEp.video_id)}</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
-          <div class="modal-field"><span>目标平台</span>
-            <div class="modal-checks">
-              <label><input type="checkbox" name="pfPlat" value="xhs" checked>小红书</label>
-              <label><input type="checkbox" name="pfPlat" value="dy" checked>抖音</label>
-              <label><input type="checkbox" name="pfPlat" value="wx" checked>视频号</label>
-            </div>
-          </div>
-          <div class="modal-field"><span>内容声明（抖音/视频号）</span>
-            <select id="pfDecl">
-              <option value="personal_opinion" selected>个人观点 / 仅供参考</option>
-              <option value="ai_generated">含 AI 生成内容</option>
-              <option value="none">不自动选</option>
-            </select>
-          </div>
-          <div class="modal-field"><span>选项</span>
-            <div class="modal-checks">
-              <label><input type="checkbox" id="pfOrig" checked>开启原创 / 自制禁转</label>
-              <label><input type="checkbox" id="pfXhsAi" checked>小红书标 AI 合成</label>
-              <label><input type="checkbox" id="pfWxNoLoc" checked>视频号不显示位置</label>
-              <label><input type="checkbox" id="pfForceReplace">覆盖已有草稿</label>
-            </div>
-          </div>
-          <div class="modal-field"><span>B站分区</span><input id="pfBiliPart" value="人工智能"></div>
-          <div class="modal-field"><span>B站简介（留空用标题）</span><input id="pfBiliDesc" placeholder="一句话简介"></div>
-          <div class="modal-field">
-            <label style="display:flex;align-items:center;gap:8px;font-weight:var(--fw-medium)">
-              <input type="checkbox" id="pfSchedOn" checked>
-              <span>定时发布（约 ±1~5 分钟错峰）</span>
-            </label>
-            <input id="pfSchedAt" type="datetime-local" value="${h(defSched)}">
-            <label style="display:flex;align-items:center;gap:8px;font-weight:var(--fw-medium);margin-top:6px">
-              <input type="checkbox" id="pfAutoSubmit" checked>
-              <span>校验通过后自动提交定时并到点自动归档</span>
-            </label>
-          </div>
-          <div class="modal-foot">
-            <button class="btn" data-action="close-modal">取消</button>
-            <button class="btn btn-dark" data-action="confirm-prefill">开始定时发布</button>
-          </div>
-        `);
+        const d = ensurePubSchedDraft(curEp);
+        const selPlats = ['xhs', 'dy', 'wx', 'bili'].filter(k => d.platforms[k]);
+        if (!selPlats.length) return toast('请至少勾选 1 个平台', 3200, 'error');
+        const pf = curEp.prefill_platforms || {};
+        const pendingPlats = selPlats.filter(k => pf[k]?.status !== 'scheduled');
+        let plats = pendingPlats;
+        let skipScheduled = true;
+        if (!pendingPlats.length) {
+          const ok = await showConfirm({
+            title: '已全部提交定时',
+            message: `当前勾选的 ${selPlats.length} 端都已提交过定时发布。\n\n确认要重新打开并覆盖/重发吗？（可能导致重复稿件）`,
+            confirmText: '仍要重发',
+          });
+          if (!ok) return;
+          plats = selPlats;
+          skipScheduled = false;
+        }
+        const schedOn = Boolean(d.enabled);
+        const scheduleAt = schedOn ? `${d.date} ${d.baseTime}`.trim() : '';
+        const platScheds = {};
+        if (schedOn) {
+          for (const pk of plats) {
+            if (d.rolled[pk]) platScheds[pk] = d.rolled[pk];
+          }
+          if (plats.includes('dy') && _dyLeadTimeWarn(platScheds.dy || scheduleAt)) {
+            const shifted = _minDyScheduleDate(Number(d.jitter || 0));
+            platScheds.dy = _fmtLocalDT(shifted);
+            d.rolled.dy = platScheds.dy;
+            d.shifted = { ...(d.shifted || {}), dy: true };
+            _savePubDraftSnapshot(d);
+            _paintPubSchedTiles();
+          }
+        }
+        await _executePrefillTask(curEp, {
+          plats,
+          forceReplace: Boolean(d.forceReplace),
+          declaration: d.declaration || 'personal_opinion',
+          enableOriginal: Boolean(d.enableOriginal),
+          xhsAiNote: Boolean(d.xhsAiNote),
+          wxHideLocation: Boolean(d.wxHideLocation),
+          biliPartition: d.biliPartition || '人工智能',
+          biliDesc: '',
+          scheduleAt,
+          scheduleJitter: Number(d.jitter || 0),
+          platformSchedules: platScheds,
+          autoSubmit: schedOn && Boolean(d.autoSubmit),
+          skipScheduled,
+        });
         return;
       }
       case 'retry-prefill-one': {
+        _closePubErrPop();
         if (!curEp) return;
         if (pushUI?.status === 'running') return toast('正在预填中，请稍候…');
         const plat = btn.dataset.plat;
         const pMap = { xhs: '小红书', dy: '抖音', wx: '视频号', bili: 'B站' };
         if (!pMap[plat]) return;
         const rec = curEp.prefill_platforms?.[plat] || {};
-        const _now = new Date();
-        const todayStr = `${_now.getFullYear()}-${String(_now.getMonth() + 1).padStart(2, '0')}-${String(_now.getDate()).padStart(2, '0')}`;
-        const defSched = `${todayStr}T18:30`;
+        const d = ensurePubSchedDraft(curEp);
+        const defSched = (d.rolled[plat] || `${d.date} ${d.baseTime}`).replace(' ', 'T');
         openModal(`
           <div class="modal-head"><h3>重试预填 · ${h(pMap[plat])}</h3><button class="btn btn-sm" data-action="close-modal">关闭</button></div>
-          ${rec.message ? `<div class="pf-err-box">${h(rec.message)}</div>` : ''}
+          ${rec.message ? `<div class="pf-err-box" title="${h(rec.message)}">${h(humanizePrefillMsg(rec.message, pMap[plat]))}</div>` : ''}
           <div class="modal-field"><span>内容声明</span>
             <select id="pfDecl">
-              <option value="personal_opinion" selected>个人观点 / 仅供参考</option>
-              <option value="ai_generated">含 AI 生成内容</option>
-              <option value="none">不自动选</option>
+              <option value="personal_opinion" ${d.declaration === 'personal_opinion' ? 'selected' : ''}>个人观点 / 仅供参考</option>
+              <option value="ai_generated" ${d.declaration === 'ai_generated' ? 'selected' : ''}>含 AI 生成内容</option>
+              <option value="none" ${d.declaration === 'none' ? 'selected' : ''}>不自动选</option>
             </select>
           </div>
           <div class="modal-field"><span>选项</span>
             <div class="modal-checks">
-              <label><input type="checkbox" id="pfOrig" checked>开启原创</label>
-              <label><input type="checkbox" id="pfXhsAi" checked>小红书标 AI 合成</label>
-              <label><input type="checkbox" id="pfWxNoLoc" checked>视频号不显示位置</label>
+              <label><input type="checkbox" id="pfOrig" ${d.enableOriginal ? 'checked' : ''}>开启原创</label>
+              <label><input type="checkbox" id="pfXhsAi" ${d.xhsAiNote ? 'checked' : ''}>小红书标 AI 合成</label>
+              <label><input type="checkbox" id="pfWxNoLoc" ${d.wxHideLocation ? 'checked' : ''}>视频号不显示位置</label>
               <label><input type="checkbox" id="pfForceReplace" ${rec.status === 'draft_exists' ? 'checked' : ''}>覆盖已有草稿</label>
             </div>
           </div>
-          ${plat === 'bili' ? '<div class="modal-field"><span>B站分区</span><input id="pfBiliPart" value="人工智能"></div><div class="modal-field"><span>B站简介（留空用标题）</span><input id="pfBiliDesc" placeholder="一句话简介"></div>' : ''}
+          ${plat === 'bili' ? `<div class="modal-field"><span>B站分区</span><input id="pfBiliPart" value="${h(d.biliPartition || '人工智能')}"></div><div class="modal-field"><span>B站简介（留空用标题）</span><input id="pfBiliDesc" placeholder="一句话简介"></div>` : ''}
           <div class="modal-field">
             <label style="display:flex;align-items:center;gap:8px;font-weight:var(--fw-medium)">
-              <input type="checkbox" id="pfSchedOn" checked>
+              <input type="checkbox" id="pfSchedOn" ${d.enabled ? 'checked' : ''}>
               <span>定时发布</span>
             </label>
             <input id="pfSchedAt" type="datetime-local" value="${h(defSched)}">
             <label style="display:flex;align-items:center;gap:8px;font-weight:var(--fw-medium);margin-top:6px">
-              <input type="checkbox" id="pfAutoSubmit" checked>
+              <input type="checkbox" id="pfAutoSubmit" ${d.autoSubmit ? 'checked' : ''}>
               <span>校验通过后自动提交定时并到点自动归档</span>
             </label>
           </div>
           <div class="modal-foot">
             <button class="btn" data-action="close-modal">取消</button>
+            <button class="btn" data-action="verify-scheduled" data-plat="${h(plat)}">先查后台状态</button>
             <button class="btn btn-dark" data-action="confirm-prefill" data-only-plat="${h(plat)}">重试 ${h(pMap[plat])}</button>
           </div>
         `);
@@ -10204,68 +10979,23 @@ document.addEventListener('click', async e => {
         const scheduleAt = schedOn ? String($('pfSchedAt')?.value || '').replace('T', ' ').trim() : '';
         const autoSubmit = schedOn && ($('pfAutoSubmit') ? Boolean($('pfAutoSubmit').checked) : false);
         $('modal')?.close();
-        const parsedPub = $('pubContentIn')
-          ? splitPubContent($('pubContentIn').value)
-          : { body: curEp.publish_body || '', hashtags: curEp.hashtags || '' };
-        const pubTitle = $('pubTitleIn')?.value?.trim() || curEp.publish_title || curEp.short_title;
-        const pubBody = parsedPub.body;
-        const pubTags = parsedPub.hashtags || curEp.hashtags || '';
-        pushUI = { folder: curEp.folder_name, status: 'running', text: '正在保存文案…', pct: 4 };
-        paintPush();
-        try {
-          if (pubTitle) {
-            const synced = await post('/api/pipeline/save-meta', {
-              stage: curEp.stage,
-              folder_name: curEp.folder_name,
-              title: pubTitle,
-              body: pubBody,
-              hashtags: pubTags,
-            });
-            curEp.publish_title = synced.publish_title || pubTitle;
-            curEp.publish_body = synced.publish_body ?? pubBody;
-            curEp.hashtags = synced.hashtags ?? pubTags;
-            curEp.plan_file = synced.plan_file || curEp.plan_file;
-            if ($('pubSyncPlan')) $('pubSyncPlan').textContent = curEp.plan_file || '发布文案.md';
-            markPubMetaDirty(false);
-          }
-          pushUI.text = '正在提交预填任务…';
-          paintPush();
-          const pfBody = {
-            stage: curEp.stage,
-            folder_name: curEp.folder_name,
-            title: pubTitle,
-            body: pubBody,
-            hashtags: pubTags,
-            platforms: plats,
-            force_replace: forceReplace,
-            declaration,
-            xhs_ai_note: xhsAiNote,
-            enable_original: enableOriginal,
-            wx_hide_location: wxHideLocation,
-            bili_partition: biliPartition,
-            bili_desc: biliDesc,
-            schedule_at: scheduleAt,
-            auto_submit: autoSubmit,
-          };
-          let res;
-          try {
-            res = await post('/api/pipeline/prefill-platforms', pfBody);
-          } catch (e) {
-            if (!e.canForce) throw e;
-            const ok = await showConfirm({
-              title: '检测到 5 分钟内刚修改过文件',
-              message: `${e.message}\n\n未检测到 ChatCut 占用。确认继续预填？`,
-              confirmText: '继续预填',
-            });
-            if (!ok) { pushUI = null; paintPush(); return; }
-            res = await post('/api/pipeline/prefill-platforms', { ...pfBody, force: true });
-          }
-          await watchPushTask(res.task_id, curEp.folder_name);
-        } catch (err) {
-          pushUI = { folder: curEp.folder_name, status: 'failed', text: '', pct: 0, error: err.message };
-          paintPush();
-          toast(`预填失败：${err.message}`, 6000, 'error');
-        }
+        const platScheds = {};
+        if (schedOn && onlyPlat && scheduleAt) platScheds[onlyPlat] = scheduleAt;
+        await _executePrefillTask(curEp, {
+          plats,
+          forceReplace,
+          declaration,
+          enableOriginal,
+          xhsAiNote,
+          wxHideLocation,
+          biliPartition,
+          biliDesc,
+          scheduleAt,
+          scheduleJitter: 0,
+          platformSchedules: platScheds,
+          autoSubmit,
+          skipScheduled: !onlyPlat,
+        });
         return;
       }
       case 'open-finder':
@@ -10802,34 +11532,13 @@ document.addEventListener('click', async e => {
       }
       case 'save-pub-meta': {
         if (!curEp) return;
-        const pubTitle = $('pubTitleIn')?.value?.trim() || '';
-        const { body: pubBody, hashtags: pubTags } = splitPubContent($('pubContentIn')?.value || '');
-        const covInEl = $('covTitleIn');
-        const payload = {
-          stage: curEp.stage,
-          folder_name: curEp.folder_name,
-          title: pubTitle,
-          body: pubBody,
-          hashtags: pubTags,
-        };
-        if (covInEl) payload.cover_title = covInEl.value;
-        const res = await post('/api/pipeline/save-meta', payload);
-        curEp.publish_title = res.publish_title || pubTitle;
-        curEp.publish_body = res.publish_body ?? pubBody;
-        curEp.hashtags = res.hashtags ?? pubTags;
-        if (covInEl && res.cover_title !== undefined) curEp.cover_title = res.cover_title;
-        curEp.plan_file = res.plan_file || curEp.plan_file;
-        if ($('pubSyncPlan')) $('pubSyncPlan').textContent = curEp.plan_file || '发布文案.md';
-        markPubMetaDirty(false);
-        return toast(`已同步至本地 ${curEp.plan_file || '发布文案.md'}`);
+        const res = await flushPubMetaSync({ skipPrediction: false, force: true });
+        if (res) return toast(`已同步至本地 ${curEp.plan_file || '发布文案.md'}`);
+        return;
       }
       case 'approve-episode': {
         if (!curEp || curEp.stage !== 'producing') return;
-        if (!(await showConfirm({
-          title: `审核通过 · ${curEp.video_id}`,
-          message: `确认将本期夹（${curEp.folder_name}）切为「待发布」？`,
-          confirmText: '确认审核通过',
-        }))) return;
+        await flushPubMetaSync({ skipPrediction: false, force: false }).catch(() => {});
         const parsedPub = $('pubContentIn')
           ? splitPubContent($('pubContentIn').value)
           : { body: curEp.publish_body || '', hashtags: curEp.hashtags || '' };
@@ -11173,6 +11882,14 @@ document.addEventListener('input', e => {
       const mineSimTitle = document.querySelector('.sim-note.mine .sim-t');
       if (mineSimTitle) mineSimTitle.textContent = e.target.value || '待拟发布标题';
     }
+    if (e.target.id === 'pubContentIn') {
+      const splitEl = $('pubTagSplitMeta');
+      if (splitEl) {
+        const cnt = _topicSplitCounts(e.target.value);
+        splitEl.textContent = `小红书·B站 ${cnt.xhsBili}/10 · 抖·视 ${cnt.dyWx}/5`;
+        splitEl.classList.toggle('is-warn', cnt.total > 10);
+      }
+    }
     if (e.target.id === 'covTitleIn') {
       const stEl = $('covConfState');
       if (stEl) {
@@ -11182,7 +11899,13 @@ document.addEventListener('input', e => {
       const cfBtn = $('covConfirmBtn');
       if (cfBtn) cfBtn.classList.add('btn-accent');
     }
-    markPubMetaDirty(true);
+    schedulePubMetaAutoSync();
+    return;
+  }
+  if (e.target.id === 'pubBiliPart' && pubSchedDraft) {
+    pubSchedDraft.biliPartition = e.target.value.trim() || '人工智能';
+    _savePubDraftSnapshot(pubSchedDraft);
+    persistPubSettingsPatch({ publish_bili_partition: pubSchedDraft.biliPartition }, true);
     return;
   }
   if (e.target.id === 'briefInput') {
@@ -11311,6 +12034,63 @@ document.addEventListener('input', e => {
 });
 
 document.addEventListener('change', async e => {
+  if (e.target.dataset?.pubPlat && pubSchedDraft) {
+    const pk = e.target.dataset.pubPlat;
+    pubSchedDraft.platforms[pk] = Boolean(e.target.checked);
+    _savePubDraftSnapshot(pubSchedDraft);
+    _paintPubSchedTiles();
+    return;
+  }
+  if (e.target.id === 'pubSchedOn' && pubSchedDraft) {
+    pubSchedDraft.enabled = Boolean(e.target.checked);
+    const dis = !pubSchedDraft.enabled;
+    ['pubJitterSel', 'pubRerollBtn', 'pubSchedDate', 'pubTimeBtn'].forEach(id => {
+      const el = $(id);
+      if (el) el.disabled = dis;
+    });
+    document.querySelectorAll('[data-action="set-pub-submit-mode"]').forEach(el => { el.disabled = dis; });
+    if (dis) _closePubTimePop();
+    _savePubDraftSnapshot(pubSchedDraft);
+    _paintPubSchedTiles();
+    return;
+  }
+  if (e.target.id === 'pubSchedDate' && pubSchedDraft) {
+    if (e.target.value) {
+      pubSchedDraft.date = e.target.value;
+      const actEps = activeEpisodes();
+      const curEp = actEps.find(x => `${x.stage}:${x.folder_name}` === pubSchedDraft.epKey) || actEps[0];
+      ensurePubSchedDraft(curEp, true);
+      _paintPubSchedTiles();
+    }
+    return;
+  }
+  if (e.target.id === 'pubJitterSel' && pubSchedDraft) {
+    const j = Math.max(0, Math.min(30, Math.round(Number(e.target.value) || 0)));
+    pubSchedDraft.jitter = j;
+    const actEps = activeEpisodes();
+    const curEp = actEps.find(x => `${x.stage}:${x.folder_name}` === pubSchedDraft.epKey) || actEps[0];
+    ensurePubSchedDraft(curEp, true);
+    _paintPubSchedTiles();
+    persistPubSettingsPatch({ publish_schedule_jitter: j }, true);
+    return;
+  }
+  if (e.target.id === 'pubDeclSel' && pubSchedDraft) {
+    pubSchedDraft.declaration = e.target.value || 'personal_opinion';
+    _savePubDraftSnapshot(pubSchedDraft);
+    persistPubSettingsPatch({ publish_declaration: pubSchedDraft.declaration }, true);
+    return;
+  }
+  if (['pubOptOrig', 'pubOptXhsAi', 'pubOptWxNoLoc', 'pubOptForceReplace'].includes(e.target.id) && pubSchedDraft) {
+    const on = Boolean(e.target.checked);
+    const lbl = e.target.closest('.pub-chip-tog');
+    if (lbl) lbl.classList.toggle('is-on', on);
+    if (e.target.id === 'pubOptOrig') { pubSchedDraft.enableOriginal = on; persistPubSettingsPatch({ publish_enable_original: on }, true); }
+    else if (e.target.id === 'pubOptXhsAi') { pubSchedDraft.xhsAiNote = on; persistPubSettingsPatch({ publish_xhs_ai_note: on }, true); }
+    else if (e.target.id === 'pubOptWxNoLoc') { pubSchedDraft.wxHideLocation = on; persistPubSettingsPatch({ publish_wx_hide_location: on }, true); }
+    else if (e.target.id === 'pubOptForceReplace') { pubSchedDraft.forceReplace = on; }
+    _savePubDraftSnapshot(pubSchedDraft);
+    return;
+  }
   if (e.target.id === 'bmVideoInput' || e.target.id === 'bmVideoInputRight') {
     const file = e.target.files?.[0];
     const tid = e.target.dataset.uploadTopic || activeTopicId;
@@ -11659,6 +12439,53 @@ setInterval(() => {
 }, 15000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) probeServerHealth({ reloadOnRecover: true });
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    if ($('pubTimePop')) _closePubTimePop();
+    if ($('pubErrPop')) _closePubErrPop();
+  }
+});
+
+window.addEventListener('beforeunload', () => {
+  saveUIState();
+  if (pubSchedDraft) _savePubDraftSnapshot(pubSchedDraft);
+  if (pubMetaState.dirty) {
+    const actEps = activeEpisodes();
+    const ep = actEps.find(x => `${x.stage}:${x.folder_name}` === studioEpKey) || actEps[0];
+    const titleEl = $('pubTitleIn');
+    const contentEl = $('pubContentIn');
+    const pubTitle = (titleEl ? titleEl.value : (ep?.publish_title || ep?.short_title || '')).trim();
+    if (ep && pubTitle) {
+      const { body: pubBody, hashtags: pubTags } = contentEl
+        ? splitPubContent(contentEl.value)
+        : { body: ep.publish_body || '', hashtags: ep.hashtags || '' };
+      const payload = {
+        stage: ep.stage,
+        folder_name: ep.folder_name,
+        title: pubTitle,
+        body: pubBody,
+        hashtags: pubTags,
+        skip_prediction: true,
+      };
+      if ($('covTitleIn')) payload.cover_title = $('covTitleIn').value;
+      try {
+        fetch('/api/pipeline/save-meta', {
+          method: 'POST',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json', 'X-Workbench-Token': window.WORKBENCH_TOKEN },
+          body: JSON.stringify(payload),
+        }).catch(() => {});
+      } catch {}
+    }
+  }
+});
+
+document.addEventListener('focusout', e => {
+  if (e.target && (e.target.id === 'pubTitleIn' || e.target.id === 'pubContentIn' || e.target.id === 'covTitleIn')) {
+    if (pubMetaState.dirty) flushPubMetaSync({ skipPrediction: true }).catch(() => {});
+  }
 });
 
 document.addEventListener('dblclick', e => {

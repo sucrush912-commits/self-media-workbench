@@ -32,6 +32,8 @@ import metrics
 import metrics_store
 import pipeline
 import prediction
+import providers
+import public_pretrain
 import server
 import sponsor
 import store as store_mod
@@ -340,6 +342,65 @@ class PipelineSponsorDissectTests(unittest.TestCase):
             self.assertEqual(meta["prefill_platforms"]["xhs"]["status"], "ok")
             self.assertEqual(meta["prefill_platforms"]["wx"]["status"], "warning")
 
+    def test_compute_platform_schedules_jitter_bili_and_dy_clamp(self):
+        import datetime
+        future = (datetime.datetime.now(library.CST).replace(tzinfo=None) + datetime.timedelta(days=2)).replace(hour=18, minute=30, second=0, microsecond=0)
+        base_str = future.strftime("%Y-%m-%d %H:%M")
+        res0 = pipeline.compute_platform_schedules(base_str, jitter=0)
+        self.assertEqual(res0["xhs"][-5:], "18:32")
+        self.assertEqual(res0["dy"][-5:], "18:29")
+        self.assertEqual(res0["wx"][-5:], "18:29")
+        self.assertEqual(res0["bili"][-5:], "18:25")
+
+        res_j = pipeline.compute_platform_schedules(base_str, jitter=5)
+        for pk, val in res_j.items():
+            dt = datetime.datetime.strptime(val, "%Y-%m-%d %H:%M")
+            diff = (dt - future).total_seconds() / 60
+            if pk == "bili":
+                self.assertEqual(dt.minute % 5, 0)
+                self.assertTrue(-9 <= diff <= 5)
+            else:
+                self.assertTrue(-5 <= diff <= 5)
+
+        soon = (datetime.datetime.now(library.CST).replace(tzinfo=None) + datetime.timedelta(minutes=40)).strftime("%Y-%m-%d %H:%M")
+        res_soon = pipeline.compute_platform_schedules(soon, jitter=0)
+        dy_dt = datetime.datetime.strptime(res_soon["dy"], "%Y-%m-%d %H:%M")
+        now_naive = datetime.datetime.now(library.CST).replace(tzinfo=None)
+        self.assertGreaterEqual((dy_dt - now_naive).total_seconds() / 60, 123)
+
+        res_ov = pipeline.compute_platform_schedules(base_str, jitter=5, platform_schedules={"xhs": future.strftime("%Y-%m-%d 18:34"), "bili": future.strftime("%Y-%m-%d 18:27")})
+        self.assertEqual(res_ov["xhs"][-5:], "18:34")
+        self.assertEqual(res_ov["bili"][-5:], "18:25")
+
+    def test_prefill_skip_scheduled_protects_completed_platform(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            data_root = proj / "自媒体工作台" / "data"
+            ep = proj / "生产中" / "视频99-12.28-跳过测试"
+            ep.mkdir(parents=True)
+            (ep / "video.mp4").write_bytes(b"fake")
+            (ep / "cover.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+            data_root.mkdir(parents=True)
+            pipeline._write_status_meta(ep, {
+                "stage": "ready",
+                "prefill_platforms": {
+                    "dy": {"platform": "dy", "label": "抖音", "status": "scheduled", "scheduled_at": "2026-12-28 17:09"},
+                },
+            })
+            res = pipeline.prefill_publish_pages(
+                data_root,
+                stage="ready",
+                folder_name=ep.name,
+                title="跳过测试",
+                hashtags="#测试",
+                platforms=["dy"],
+                skip_scheduled=True,
+            )
+            self.assertEqual(res["status"], "success")
+            self.assertTrue(res.get("skipped_scheduled"))
+            self.assertEqual(res["results"][0]["platform"], "dy")
+            self.assertEqual(res["results"][0]["scheduled_at"], "2026-12-28 17:09")
+
     def test_dissect_candidate_urls_no_cross_domain_rewrite(self):
         urls = dissect._candidate_video_urls("https://cdn.example.com/v/1.mp4?sig=abc")
         self.assertTrue(all("xhscdn.com" not in u for u in urls))
@@ -591,6 +652,143 @@ class LiveReadOnlyServerTests(unittest.TestCase):
             # Invalid XHS note_id still fails fast
             with self.assertRaises(ValueError):
                 st.material({"note_id": "not-valid-id", "url": "https://www.xiaohongshu.com/explore/bad"})
+
+
+class GetNoteCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+        store_mod.initialize(self.root)
+        self.store = Store(self.root)
+
+    def tearDown(self):
+        self.store.close()
+        self.td.cleanup()
+
+    def test_collect_deletes_created_note_and_clears_getnote_id(self):
+        url = "https://www.xiaohongshu.com/explore/671234567890abcdef123456"
+        calls = []
+
+        def fake_cli_json(args, timeout=45):
+            calls.append(list(args))
+            if args[0] == "save":
+                return {"success": True, "data": {"note": {"note_id": "900100200300400500", "title": "测试视频"}}}
+            if args[0] == "note" and args[1] != "delete":
+                return {"success": True, "data": {"note": {"note_id": "900100200300400500", "title": "测试视频", "content": "摘要", "web_page": {"url": url, "content": "这里是完整口播逐字稿内容"}}}}
+            if args[:2] == ["note", "delete"]:
+                return {"success": True, "data": {}}
+            raise AssertionError(f"unexpected cli call: {args}")
+
+        with mock.patch.object(providers, "cli_json", side_effect=fake_cli_json), \
+             mock.patch.object(providers, "_GETNOTE_IDEMPOTENCY_SUPPORTED", False):
+            res = providers.collect(self.store, url, provider="auto", max_calls=0)
+
+        self.assertTrue(res["operation_success"])
+        self.assertTrue(res["has_original_content"])
+        self.assertEqual(res["provider_checks"]["getnote"]["cleanup"], {"deleted": True, "note_id": "900100200300400500"})
+        self.assertIn(["note", "delete", "900100200300400500", "--yes"], calls)
+        saved = self.store.get("materials", res["id"])
+        self.assertTrue(saved.get("getnote_deleted"))
+        self.assertNotIn("getnote_id", saved)
+        self.assertEqual(saved.get("deleted_getnote_id"), "900100200300400500")
+        self.assertIn("完整口播逐字稿", saved.get("source_content", ""))
+
+    def test_collect_deletes_created_note_even_when_empty(self):
+        url = "https://www.xiaohongshu.com/explore/671234567890abcdef123457"
+        calls = []
+
+        def fake_cli_json(args, timeout=45):
+            calls.append(list(args))
+            if args[0] == "save":
+                return {"success": True, "data": {"note": {"note_id": "900100200300400501", "title": "空内容", "content": "只有摘要", "web_page": {"url": url, "content": ""}}}}
+            if args[:2] == ["note", "delete"]:
+                return {"success": True, "data": {}}
+            raise AssertionError(f"unexpected cli call: {args}")
+
+        with mock.patch.object(providers, "cli_json", side_effect=fake_cli_json), \
+             mock.patch.object(providers, "_GETNOTE_IDEMPOTENCY_SUPPORTED", False):
+            res = providers.collect(self.store, url, provider="auto", max_calls=0)
+
+        self.assertEqual(res["provider_checks"]["getnote"]["cleanup"], {"deleted": True, "note_id": "900100200300400501"})
+        self.assertIn(["note", "delete", "900100200300400501", "--yes"], calls)
+
+    def test_collect_skips_delete_for_existing_getnote_id(self):
+        url = "https://www.xiaohongshu.com/explore/671234567890abcdef123458"
+        calls = []
+
+        def fake_cli_json(args, timeout=45):
+            calls.append(list(args))
+            if args[0] == "note" and args[1] != "delete":
+                return {"success": True, "data": {"note": {"note_id": "900100200300400502", "title": "已有笔记", "web_page": {"url": url, "content": "已有原文"}}}}
+            raise AssertionError(f"should not delete existing note: {args}")
+
+        with mock.patch.object(providers, "cli_json", side_effect=fake_cli_json):
+            res = providers.collect(self.store, url, provider="auto", existing_getnote_id="900100200300400502", max_calls=0)
+
+        self.assertTrue(res["operation_success"])
+        self.assertNotIn("cleanup", res["provider_checks"]["getnote"])
+
+    def test_collect_keeps_transcript_and_id_when_delete_fails(self):
+        url = "https://www.xiaohongshu.com/explore/671234567890abcdef123459"
+
+        def fake_cli_json(args, timeout=45):
+            if args[0] == "save":
+                return {"success": True, "data": {"note": {"note_id": "900100200300400503", "title": "删除失败", "web_page": {"url": url, "content": "保留原文内容"}}}}
+            if args[:2] == ["note", "delete"]:
+                raise providers.ProviderError("getnote_failed：网络抖动")
+            raise AssertionError(f"unexpected cli call: {args}")
+
+        with mock.patch.object(providers, "cli_json", side_effect=fake_cli_json), \
+             mock.patch.object(providers, "_GETNOTE_IDEMPOTENCY_SUPPORTED", False):
+            res = providers.collect(self.store, url, provider="auto", max_calls=0)
+
+        self.assertTrue(res["has_original_content"])
+        self.assertFalse(res["provider_checks"]["getnote"]["cleanup"]["deleted"])
+        self.assertTrue(any("getnote_cleanup_failed" in x for x in res["issues"]))
+        saved = self.store.get("materials", res["id"])
+        self.assertEqual(saved.get("getnote_id"), "900100200300400503")
+        self.assertFalse(saved.get("getnote_deleted"))
+
+    def test_public_pretrain_deletes_note_after_sampling(self):
+        pdir = prediction.pred_dir(self.root)
+        pdir.mkdir(parents=True, exist_ok=True)
+        feat_path = pdir / "public_features.json"
+        feat_path.write_text(json.dumps({
+            "BM-001": {
+                "ref_code": "BM-001",
+                "url": "https://www.xiaohongshu.com/explore/671234567890abcdef123460",
+                "physical": {"duration_sec": 30},
+                "metrics_public": {"likes": 100},
+                "transcript_status": "not_requested",
+                "transcript": "",
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        deleted_ids = []
+
+        def fake_run(cmd, capture_output=True, text=True, timeout=65):
+            if cmd[:2] == ["getnote", "save"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=json.dumps({"success": True, "data": {"note": {"note_id": "900100200300400504", "original_text": "这是一段足够长的测试逐字稿内容超过二十个字符"}}}),
+                    stderr="",
+                )
+            raise AssertionError(f"unexpected subprocess call: {cmd}")
+
+        def fake_delete(nid, timeout=30):
+            deleted_ids.append(nid)
+            return True, ""
+
+        with mock.patch.object(public_pretrain.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(public_pretrain.providers, "delete_getnote", side_effect=fake_delete), \
+             mock.patch.object(public_pretrain.time, "sleep"):
+            res = public_pretrain.sample_getnote_transcripts(self.root, n_samples=1)
+
+        self.assertEqual(res["ok"], 1)
+        self.assertEqual(deleted_ids, ["900100200300400504"])
+        updated = json.loads(feat_path.read_text(encoding="utf-8"))
+        self.assertTrue(updated["BM-001"]["getnote_deleted"])
+        self.assertEqual(updated["BM-001"]["transcript_status"], "ok")
 
 
 if __name__ == "__main__":

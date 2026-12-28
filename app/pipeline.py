@@ -3,6 +3,7 @@
 import datetime
 import json
 import os
+import random
 import re
 import shutil
 import struct
@@ -21,6 +22,7 @@ from library import CST, original_title
 FEISHU_CHAT_ID = os.environ.get("WORKBENCH_FEISHU_CHAT_ID", "").strip()
 LARK_CLI = paths.find_bin("lark-cli", "WORKBENCH_LARK_CLI")
 PUBLISH_PREFILL_SCRIPT = Path(__file__).resolve().parent / "publish_prefill.mjs"
+VERIFY_SCHEDULED_SCRIPT = Path(__file__).resolve().parent / "verify_scheduled.mjs"
 PUBLISH_PLATFORMS = (("xhs", "小红书"), ("dy", "抖音"), ("wx", "视频号"), ("bili", "B站"))
 VALID_PUBLISH_PLATFORMS = frozenset(k for k, _ in PUBLISH_PLATFORMS)
 
@@ -1432,6 +1434,181 @@ def _split_hashtags(raw: str) -> List[str]:
     return tags
 
 
+def compute_platform_schedules(
+    schedule_at: str,
+    jitter: int = 0,
+    platform_schedules: Optional[Dict[str, str]] = None,
+    platforms: Optional[List[str]] = None,
+) -> Dict[str, str]:
+    """Compute per-platform scheduled timestamps (YYYY-MM-DD HH:MM) with optional random jitter."""
+    out: Dict[str, str] = {}
+    targets = [p for p in (platforms or [k for k, _ in PUBLISH_PLATFORMS]) if p in VALID_PUBLISH_PLATFORMS]
+    provided = platform_schedules if isinstance(platform_schedules, dict) else {}
+    dt_re = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$")
+
+    def _fmt_dt(dt_obj: datetime.datetime, plat: str) -> str:
+        if plat == "bili":
+            dt_obj = dt_obj.replace(minute=(dt_obj.minute // 5) * 5, second=0, microsecond=0)
+        return dt_obj.strftime("%Y-%m-%d %H:%M")
+
+    def _clamp_dy(dt_obj: datetime.datetime, jitter_mins: int) -> datetime.datetime:
+        min_dy = (datetime.datetime.now(CST).replace(tzinfo=None) + datetime.timedelta(minutes=125)).replace(second=0, microsecond=0)
+        if dt_obj < min_dy:
+            extra = random.randint(0, min(jitter_mins, 5)) if jitter_mins > 0 else 0
+            return min_dy + datetime.timedelta(minutes=extra)
+        return dt_obj
+
+    base_clean = str(schedule_at or "").replace("T", " ").strip()[:16]
+    m_base = dt_re.match(base_clean)
+    base_dt: Optional[datetime.datetime] = None
+    if m_base:
+        try:
+            base_dt = datetime.datetime(
+                int(m_base.group(1)), int(m_base.group(2)), int(m_base.group(3)),
+                int(m_base.group(4)), int(m_base.group(5)),
+            )
+        except ValueError:
+            base_dt = None
+
+    j = max(0, min(30, int(jitter or 0)))
+    default_offsets = {"xhs": 2, "dy": -1, "wx": -1, "bili": -5}
+    used_mins = set()
+    for p in targets:
+        raw_ov = str(provided.get(p) or "").replace("T", " ").strip()[:16]
+        m_ov = dt_re.match(raw_ov)
+        if m_ov:
+            try:
+                ov_dt = datetime.datetime(
+                    int(m_ov.group(1)), int(m_ov.group(2)), int(m_ov.group(3)),
+                    int(m_ov.group(4)), int(m_ov.group(5)),
+                )
+                if p == "dy":
+                    ov_dt = _clamp_dy(ov_dt, j)
+                out[p] = _fmt_dt(ov_dt, p)
+                used_mins.add(out[p])
+                continue
+            except ValueError:
+                pass
+        if not base_dt:
+            continue
+        if j > 0:
+            pick = base_dt + datetime.timedelta(minutes=random.randint(-j, j))
+            # Best-effort stagger if two platforms collide on the same minute
+            for _ in range(8):
+                cand_dt = _clamp_dy(pick, j) if p == "dy" else pick
+                cand = _fmt_dt(cand_dt, p)
+                if cand not in used_mins:
+                    pick = cand_dt
+                    break
+                pick = base_dt + datetime.timedelta(minutes=random.randint(-j, j))
+            if p == "dy":
+                pick = _clamp_dy(pick, j)
+            out[p] = _fmt_dt(pick, p)
+        else:
+            pick = base_dt + datetime.timedelta(minutes=default_offsets.get(p, 0))
+            if p == "dy":
+                pick = _clamp_dy(pick, 0)
+            out[p] = _fmt_dt(pick, p)
+        used_mins.add(out[p])
+    return out
+
+
+def verify_scheduled_platforms(
+    data_root: Path,
+    stage: str,
+    folder_name: str,
+    title: str = "",
+    platforms: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Read-only check of creator content-manage lists to sync manually scheduled statuses."""
+    folder = _resolve_episode_dir(data_root, stage, folder_name)
+    meta_pub = _extract_publish_meta(folder)
+    check_title = str(title or meta_pub.get("title") or "").strip()
+    if not check_title:
+        raise ValueError("缺少作品标题，无法在后台列表检索")
+    ego_bin = paths.find_bin("ego-browser", "WORKBENCH_EGO_BIN")
+    if not ego_bin:
+        raise ValueError("未找到本机 ego-browser 命令")
+    if not VERIFY_SCHEDULED_SCRIPT.is_file():
+        raise ValueError(f"缺少复核脚本：{VERIFY_SCHEDULED_SCRIPT.name}")
+    target_plats = [p for p in (platforms or [k for k, _ in PUBLISH_PLATFORMS]) if p in VALID_PUBLISH_PLATFORMS]
+    if not target_plats:
+        raise ValueError("请至少选择 1 个平台")
+    cfg = {
+        "profileId": "Profile 1",
+        "title": check_title,
+        "platforms": target_plats,
+    }
+    src = VERIFY_SCHEDULED_SCRIPT.read_text(encoding="utf-8")
+    payload = f"const RUN_CONFIG = {json.dumps(cfg, ensure_ascii=False)};\n{src}"
+    proc = subprocess.run([ego_bin, "nodejs"], input=payload, text=True, capture_output=True, timeout=90)
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    marker = "VERIFY_RESULT:"
+    pos = combined.rfind(marker)
+    if pos == -1:
+        tail = " ".join(combined.split())[-240:]
+        raise ValueError(f"复核脚本异常退出：{tail}")
+    parsed, _ = json.JSONDecoder().raw_decode(combined, pos + len(marker))
+    rows = parsed.get("results") or []
+
+    # 仅把后台明确找到已定时的平台更新为 scheduled，绝不清空或覆盖未查出的端
+    ts_iso = _now_iso_cst()
+    st_meta = _read_status_meta(folder)
+    pf_map = dict(st_meta.get("prefill_platforms") or {})
+    max_dt = _parse_cst_datetime(str(st_meta.get("scheduled_publish_at") or ""))
+    sched_plats = set(st_meta.get("scheduled_platforms") or [])
+    synced_cnt = 0
+    for r in rows:
+        pk = str(r.get("platform") or "").strip()
+        if not pk:
+            continue
+        if r.get("status") == "scheduled":
+            sched_str = str(r.get("scheduled_at") or "").strip()
+            pf_map[pk] = {
+                **(pf_map.get(pk) or {}),
+                "platform": pk,
+                "label": str(r.get("label") or pk),
+                "status": "scheduled",
+                "scheduled_at": sched_str,
+                "warnings": [],
+                "message": str(r.get("message") or f"已从后台核实定时（{sched_str}）"),
+                "updated_at": ts_iso,
+            }
+            synced_cnt += 1
+            if sched_str:
+                dt = _parse_cst_datetime(sched_str)
+                if dt and (max_dt is None or dt > max_dt):
+                    max_dt = dt
+            sched_plats.add(pk)
+    rename_info: Dict[str, Any] = {"renamed": False}
+    if synced_cnt > 0:
+        st_meta["prefill_platforms"] = pf_map
+        st_meta["stage"] = "ready"
+        st_meta.setdefault("approved_at", ts_iso)
+        if max_dt:
+            st_meta["scheduled_publish_at"] = max_dt.isoformat(timespec="seconds")
+        st_meta["scheduled_platforms"] = [p for p in ("xhs", "dy", "wx", "bili") if p in sched_plats]
+        st_meta["auto_archive_enabled"] = True
+        st_meta["auto_archive_last_error"] = ""
+        _write_status_meta(folder, st_meta)
+        if max_dt:
+            try:
+                folder, rename_info = _rename_episode_to_final(
+                    data_root, folder, publish_date=max_dt.strftime("%Y-%m-%d"),
+                )
+            except Exception as exc:
+                rename_info = {"renamed": False, "error": str(exc)[:240]}
+    return {
+        "ok": True,
+        "synced_count": synced_cnt,
+        "folder_name": folder.name,
+        "rename": rename_info,
+        "results": rows,
+        "prefill_platforms": pf_map,
+        "scheduled_publish_at": str(st_meta.get("scheduled_publish_at") or ""),
+    }
+
+
 def prefill_publish_pages(
     data_root: Path,
     stage: str,
@@ -1448,7 +1625,10 @@ def prefill_publish_pages(
     bili_partition: str = "人工智能",
     bili_desc: str = "",
     schedule_at: str = "",
+    schedule_jitter: int = 0,
+    platform_schedules: Optional[Dict[str, str]] = None,
     auto_submit: bool = False,
+    skip_scheduled: bool = True,
     progress_cb=None,
     force: bool = False,
 ) -> Dict[str, Any]:
@@ -1478,6 +1658,32 @@ def prefill_publish_pages(
     target_plats = [p for p in (platforms or [k for k, _ in PUBLISH_PLATFORMS]) if p in VALID_PUBLISH_PLATFORMS]
     if not target_plats:
         raise ValueError("请至少选择 1 个目标平台")
+    skipped_results: List[Dict[str, Any]] = []
+    if skip_scheduled:
+        st_meta = _read_status_meta(folder)
+        prev_pf = st_meta.get("prefill_platforms") if isinstance(st_meta.get("prefill_platforms"), dict) else {}
+        label_map = dict(PUBLISH_PLATFORMS)
+        remain_plats: List[str] = []
+        for p in target_plats:
+            rec = prev_pf.get(p) if isinstance(prev_pf.get(p), dict) else {}
+            if rec.get("status") == "scheduled":
+                skipped_results.append({
+                    **rec,
+                    "platform": p,
+                    "label": str(rec.get("label") or label_map.get(p, p)),
+                    "status": "scheduled",
+                })
+            else:
+                remain_plats.append(p)
+        target_plats = remain_plats
+        if not target_plats:
+            return {
+                "status": "success",
+                "folder": folder_name,
+                "platforms": [],
+                "skipped_scheduled": True,
+                "results": skipped_results,
+            }
 
     ego_bin = paths.find_bin("ego-browser", "WORKBENCH_EGO_BIN")
     if not ego_bin:
@@ -1496,6 +1702,13 @@ def prefill_publish_pages(
     os.close(prog_fd)
     prog_path = Path(prog_name)
 
+    clean_sched_at = str(schedule_at or "").replace("T", " ").strip()[:16]
+    resolved_scheds = compute_platform_schedules(
+        clean_sched_at,
+        jitter=int(schedule_jitter or 0),
+        platform_schedules=platform_schedules,
+        platforms=target_plats,
+    ) if clean_sched_at else {}
     cfg = {
         "platforms": target_plats,
         "profileId": "Profile 1",
@@ -1514,7 +1727,9 @@ def prefill_publish_pages(
         "wxHideLocation": bool(wx_hide_location),
         "biliPartition": str(bili_partition or "人工智能").strip(),
         "biliDesc": str(bili_desc or "").strip(),
-        "scheduleAt": str(schedule_at or "").replace("T", " ").strip()[:16],
+        "scheduleAt": clean_sched_at,
+        "scheduleJitter": max(0, min(30, int(schedule_jitter or 0))),
+        "platformSchedules": resolved_scheds,
         "autoSubmit": bool(auto_submit),
         "progressPath": str(prog_path),
     }
@@ -1594,7 +1809,7 @@ def prefill_publish_pages(
     if not isinstance(parsed_res.get("results"), list):
         raise ValueError(f"四端预填返回格式异常：{str(parsed_res)[:200]}")
 
-    results = parsed_res["results"]
+    results = skipped_results + parsed_res["results"]
     statuses = [r.get("status") for r in results]
     if all(s in ("scheduled", "ok", "warning") for s in statuses):
         overall = "success"

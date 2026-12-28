@@ -27,6 +27,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import prediction  # noqa: E402
+import providers  # noqa: E402
 
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -219,25 +220,27 @@ def sample_getnote_transcripts(data_root: Path, n_samples: int = 18) -> Dict[str
             print(f"  [{idx}/{len(targets)}] {rc} cached ({len(d['transcript'])} chars)", flush=True)
             continue
         url = d["url"]
+        nid = ""
         try:
             p = subprocess.run(["getnote", "save", url, "-o", "json"], capture_output=True, text=True, timeout=65)
             txt = ""
-            if p.returncode == 0 and p.stdout.strip():
+            if p.stdout and p.stdout.strip():
                 try:
                     j = json.loads(p.stdout)
                     data = j.get("data") if isinstance(j, dict) else {}
                     note = data.get("note") if isinstance(data, dict) and isinstance(data.get("note"), dict) else data
                     if isinstance(note, dict):
-                        txt = str(note.get("original_text") or note.get("transcript") or note.get("source_content") or note.get("content") or "").strip()
-                        if not txt and (note.get("note_id") or note.get("id")):
-                            nid = str(note.get("note_id") or note.get("id"))
-                            p2 = subprocess.run(["getnote", "note", nid, "-o", "json"], capture_output=True, text=True, timeout=30)
-                            if p2.returncode == 0 and p2.stdout.strip():
-                                j2 = json.loads(p2.stdout)
-                                n2 = (j2.get("data") or j2) if isinstance(j2, dict) else {}
-                                if isinstance(n2, dict) and isinstance(n2.get("note"), dict):
-                                    n2 = n2["note"]
-                                txt = str(n2.get("original_text") or n2.get("transcript") or n2.get("source_content") or n2.get("content") or "").strip()
+                        nid = str(note.get("note_id") or note.get("id") or "").strip()
+                        if p.returncode == 0:
+                            txt = str(note.get("original_text") or note.get("transcript") or note.get("source_content") or note.get("content") or "").strip()
+                            if not txt and nid:
+                                p2 = subprocess.run(["getnote", "note", nid, "-o", "json"], capture_output=True, text=True, timeout=30)
+                                if p2.returncode == 0 and p2.stdout.strip():
+                                    j2 = json.loads(p2.stdout)
+                                    n2 = (j2.get("data") or j2) if isinstance(j2, dict) else {}
+                                    if isinstance(n2, dict) and isinstance(n2.get("note"), dict):
+                                        n2 = n2["note"]
+                                    txt = str(n2.get("original_text") or n2.get("transcript") or n2.get("source_content") or n2.get("content") or "").strip()
                 except Exception:
                     txt = ""
             if txt and len(txt) >= 20:
@@ -254,6 +257,12 @@ def sample_getnote_transcripts(data_root: Path, n_samples: int = 18) -> Dict[str
             store[rc]["transcript_status"] = "error"
             fail_cnt += 1
             print(f"  [{idx}/{len(targets)}] {rc} ERR {str(e)[:80]}", flush=True)
+        finally:
+            if nid:
+                deleted, del_err = providers.delete_getnote(nid)
+                store[rc]["getnote_deleted"] = deleted
+                if not deleted:
+                    print(f"  [{idx}/{len(targets)}] {rc} CLEANUP_WARN {nid}: {del_err}", flush=True)
         if idx % 3 == 0 or idx == len(targets):
             prediction._save_json(out_path, store)
         time.sleep(0.6)

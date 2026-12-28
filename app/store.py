@@ -135,6 +135,14 @@ DEFAULT_SETTINGS = {
     "metrics_schedule_enabled": False,
     "metrics_schedule_times": ["10:10", "22:10"],
     "metrics_schedule_ai_brief": False,
+    "publish_schedule_time": "18:30",
+    "publish_schedule_jitter": 5,
+    "publish_declaration": "personal_opinion",
+    "publish_enable_original": True,
+    "publish_xhs_ai_note": True,
+    "publish_wx_hide_location": True,
+    "publish_auto_submit": True,
+    "publish_bili_partition": "人工智能",
 }
 
 DEFAULT_CONFIG = {
@@ -1025,6 +1033,21 @@ class Store:
             d["setup_completed"] = bool(d.get("setup_completed", False))
             d["git_sync_enabled"] = bool(d.get("git_sync_enabled", False))
             d["metrics_schedule_times"] = validate_schedule_times(d["metrics_schedule_times"])
+            pst = str(d.get("publish_schedule_time") or "18:30").strip()
+            if not re.match(r"^(?:[01]\d|2[0-3]):[0-5]\d$", pst):
+                raise ValueError("定时发布时间格式应为 HH:MM（00:00—23:59）")
+            d["publish_schedule_time"] = pst
+            psj = d.get("publish_schedule_jitter", 5)
+            if type(psj) is not int or not (0 <= psj <= 30):
+                raise ValueError("定时发布随机波动需为 0—30 的整数分钟")
+            d["publish_schedule_jitter"] = psj
+            pdecl = str(d.get("publish_declaration") or "personal_opinion").strip()
+            if pdecl not in ("personal_opinion", "ai_generated", "none"):
+                raise ValueError("不支持的内容声明类型")
+            d["publish_declaration"] = pdecl
+            for bkey in ("publish_enable_original", "publish_xhs_ai_note", "publish_wx_hide_location", "publish_auto_submit"):
+                d[bkey] = bool(d.get(bkey, DEFAULT_SETTINGS[bkey]))
+            d["publish_bili_partition"] = str(d.get("publish_bili_partition") or "人工智能").strip()[:24] or "人工智能"
             cfg.update(d)
             self._save_raw_config(cfg)
             return d
@@ -1078,6 +1101,8 @@ class Store:
                 doc["title"] = old.get("title", "") if original_title(old) else ""
                 if not original_title(old):
                     doc["original_title_verified"] = False
+            if record.get("getnote_deleted") is True:
+                doc.pop("getnote_id", None)
             doc.setdefault("account_scope", self.default_scope())
             doc.setdefault("source", "个人收集")
             doc.setdefault("starred", False)

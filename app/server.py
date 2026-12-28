@@ -1591,7 +1591,7 @@ def serve(root, port=0, builder=None, workspace=None):
                         cover_title=cov_title_arg,
                         confirm_cover=cov_confirm_arg,
                     )
-                    if st in ("producing", "ready"):
+                    if st in ("producing", "ready") and not bool(payload.get("skip_prediction", False)):
                         vid = _extract_video_id_from_folder(fname, res)
                         if vid:
                             manager.submit("prediction_run", {"video_id": vid, "force": True, "use_llm": True})
@@ -1608,6 +1608,20 @@ def serve(root, port=0, builder=None, workspace=None):
                     vid = _extract_video_id_from_folder(fname, res)
                     if vid:
                         manager.submit("prediction_run", {"video_id": vid, "force": True, "use_llm": True})
+                    return self.reply(res)
+                if route_path == "/api/pipeline/verify-scheduled":
+                    fname = str(payload.get("folder_name") or "").strip()
+                    if not fname:
+                        raise ValueError("缺少期夹名称")
+                    st = str(payload.get("stage") or "ready").strip()
+                    plats = payload.get("platforms") if isinstance(payload.get("platforms"), list) else None
+                    res = pipeline.verify_scheduled_platforms(
+                        root,
+                        stage=st,
+                        folder_name=fname,
+                        title=str(payload.get("title") or "").strip(),
+                        platforms=plats,
+                    )
                     return self.reply(res)
                 if route_path == "/api/pipeline/prefill-platforms":
                     fname = str(payload.get("folder_name") or "").strip()
@@ -1636,7 +1650,10 @@ def serve(root, port=0, builder=None, workspace=None):
                         "bili_partition": str(payload.get("bili_partition") or "人工智能").strip(),
                         "bili_desc": str(payload.get("bili_desc") or "").strip(),
                         "schedule_at": str(payload.get("schedule_at") or "").strip(),
+                        "schedule_jitter": max(0, min(30, int(payload.get("schedule_jitter") or 0))),
+                        "platform_schedules": payload.get("platform_schedules") if isinstance(payload.get("platform_schedules"), dict) else {},
                         "auto_submit": bool(payload.get("auto_submit", False)),
+                        "skip_scheduled": bool(payload.get("skip_scheduled", True)),
                         "force": force_push,
                     })}, 202)
                 if route_path == "/api/articles/save":
