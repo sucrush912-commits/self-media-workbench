@@ -59,6 +59,9 @@ FEATURE_NAMES: List[str] = [
     "has_cta_or_loop",         # 结尾关注钩子或极短循环复看性
     "career_result_punch",     # 强结果/逆袭/具体时间线数字钩子（如0经验/1个月拿Offer/10天上线）
     "tutorial_actionability",  # 手把手保姆级工具实操与可直接跟着落地的步骤完整度
+    "tangible_deliverable",    # cheat-on-content v1 TD：具体可交付成品与高搜索工具刚需
+    "screen_demo_format",      # 真实MP4横屏录屏演示教程画幅信号（width>height + 实操）
+    "visual_cut_rhythm",       # 真实MP4每分钟画面切镜节奏归一化（scene_cuts_per_min）
 ]
 
 FEATURE_LABELS: Dict[str, str] = {
@@ -76,6 +79,9 @@ FEATURE_LABELS: Dict[str, str] = {
     "has_cta_or_loop": "收尾/循环性",
     "career_result_punch": "结果逆袭钩子",
     "tutorial_actionability": "保姆实操度",
+    "tangible_deliverable": "可交付成品度(TD)",
+    "screen_demo_format": "录屏实操画幅",
+    "visual_cut_rhythm": "剪辑切镜节奏",
 }
 
 PLATFORMS = ("xhs", "dy", "wx")
@@ -182,12 +188,24 @@ FEATURE_SUBSETS: Dict[str, List[str]] = {
         "title_hook_clarity", "tech_crowd_purity", "has_cta_or_loop",
         "career_result_punch", "tutorial_actionability",
     ],
+    "td_focused_9": [
+        "tangible_deliverable", "screen_demo_format", "tutorial_actionability",
+        "career_result_punch", "share_trigger_score", "title_hook_clarity",
+        "has_cta_or_loop", "tech_crowd_purity", "speech_energy_norm",
+    ],
+    "v2_td_monotone_11": [
+        "tangible_deliverable", "tutorial_actionability", "topic_specificity",
+        "save_value_density", "title_hook_clarity", "cover_thumb_stop",
+        "career_result_punch", "share_trigger_score", "has_cta_or_loop",
+        "speech_energy_norm", "screen_demo_format",
+    ],
 }
 
 # Candidate platform-aware priors learned strictly from domain logic or public engagement ratios (no episode IDs!)
 PRIOR_PROFILES: List[str] = [
     "v0_general", "v0_balanced_low_var", "v0_hook_heavy", "v0_public_pretrained",
     "v1_nn_ridge", "v1_nn_huber", "v1_nn_adaptive", "v1_nn_adaptive_2stage",
+    "v2_nn_balanced_2stage", "v2_nn_huber_2stage",
 ]
 
 
@@ -426,15 +444,16 @@ def extract_physical_features(video_path: Optional[Path], cover_path: Optional[P
         tw = 90
         th = max(2, int(round(tw * (h_src / max(1.0, w_src))) // 2 * 2)) if (w_src > 0 and h_src > 0) else 160
 
-        # Motion & scene changes via downsampled raw grayscale frames (2 fps)
+        # Motion & scene changes via downsampled raw grayscale frames (2 fps, first 90s so 1GB+ long videos never timeout)
         try:
             r = subprocess.run(
                 [
                     "ffmpeg", "-v", "error", "-i", str(video_path),
+                    "-t", "90",
                     "-vf", f"fps=2,scale={tw}:{th},format=gray",
                     "-f", "rawvideo", "-pix_fmt", "gray", "-",
                 ],
-                capture_output=True, timeout=60,
+                capture_output=True, timeout=120,
             )
             if r.returncode != 0:
                 phys_errors.append(f"ffmpeg-video rc={r.returncode}: {(r.stderr or b'').decode('utf-8', 'ignore').strip()[:120]}")
@@ -449,7 +468,8 @@ def extract_physical_features(video_path: Optional[Path], cover_path: Optional[P
                     out["motion_0_3s"] = round(float(early.mean()), 4)
                     out["motion_body"] = round(float(diffs.mean()), 4)
                     cuts = int(np.sum(diffs > 0.14))
-                    eff_dur = max(1.0, out["duration_sec"] or (n_frames / 2.0))
+                    scanned_dur = min(out["duration_sec"] or (n_frames / 2.0), n_frames / 2.0)
+                    eff_dur = max(1.0, scanned_dur)
                     out["scene_cuts_per_min"] = round(cuts / (eff_dur / 60.0), 2)
                 else:
                     phys_errors.append(f"ffmpeg-video produced only {n_frames} frames")
@@ -536,6 +556,12 @@ def heuristic_semantic_features(title: str, body: str, hashtags: List[str], scri
     tut_kw = ["保姆", "教程", "从0到1", "部署", "上线", "搭建", "设置", "配置", "手把手", "实操", "安装", "步骤"]
     res_hits = sum(1 for k in result_kw if k in f"{title} {script_text[:600]}".lower())
     tut_hits = sum(1 for k in tut_kw if k in f"{title} {tags_s} {script_text[:600]}".lower())
+    tut_score = round(min(1.0, max(0.12, 0.15 + tut_hits * 0.18)), 3)
+    res_score = round(min(1.0, max(0.12, 0.16 + res_hits * 0.18)), 3)
+    is_landscape = 1.0 if (float(phys.get("width") or 0) > float(phys.get("height") or 0) and float(phys.get("width") or 0) > 0) else 0.0
+    screen_demo = round(min(1.0, is_landscape * (0.45 + 0.55 * tut_score)), 3)
+    cut_rhythm = round(min(1.0, max(0.0, float(phys.get("scene_cuts_per_min") or 0.0) / 15.0)), 3)
+    td_score = round(min(1.0, max(0.10, 0.45 * tut_score + 0.30 * res_score + 0.25 * screen_demo)), 3)
 
     return {
         "topic_specificity": round(min(1.0, max(0.10, 0.25 + tool_hits * 0.12 - gen_hits * 0.18)), 3),
@@ -550,8 +576,11 @@ def heuristic_semantic_features(title: str, body: str, hashtags: List[str], scri
         "visual_motion_norm": round(vis_m, 3),
         "speech_energy_norm": round(sp_e, 3),
         "has_cta_or_loop": round(max(cta_hit * 0.8, 0.85 if 10 <= dur <= 18 and talking >= 0.6 else 0.2), 3),
-        "career_result_punch": round(min(1.0, max(0.12, 0.16 + res_hits * 0.18)), 3),
-        "tutorial_actionability": round(min(1.0, max(0.12, 0.15 + tut_hits * 0.18)), 3),
+        "career_result_punch": res_score,
+        "tutorial_actionability": tut_score,
+        "tangible_deliverable": td_score,
+        "screen_demo_format": screen_demo,
+        "visual_cut_rhythm": cut_rhythm,
     }
 
 
@@ -574,12 +603,13 @@ def score_semantic_with_llm(title: str, body: str, hashtags: List[str], script_t
             "has_cta_or_loop": {"type": "number"},
             "career_result_punch": {"type": "number"},
             "tutorial_actionability": {"type": "number"},
+            "tangible_deliverable": {"type": "number"},
         },
         "required": [
             "topic_specificity", "hook_strength_3s", "talking_head_dynamic",
             "save_value_density", "share_trigger_score", "cover_thumb_stop",
             "title_hook_clarity", "tech_crowd_purity", "has_cta_or_loop",
-            "career_result_punch", "tutorial_actionability",
+            "career_result_punch", "tutorial_actionability", "tangible_deliverable",
         ],
     }
     payload = {
@@ -612,7 +642,8 @@ def score_semantic_with_llm(title: str, body: str, hashtags: List[str], script_t
         "- tech_crowd_purity: 受众是否偏向高纯科技数码/AI工具用户而非泛办公\n"
         "- has_cta_or_loop: 结尾关注引导或极短高密度循环复看性\n"
         "- career_result_punch: 强结果/逆袭/具体时间线数字钩子强度（如0经验/文科/1个月拿Offer/10天上线/5个月路径）\n"
-        "- tutorial_actionability: 手把手保姆级工具实操与可直接跟着落地的步骤完整度\n\n"
+        "- tutorial_actionability: 手把手保姆级工具实操与可直接跟着落地的步骤完整度\n"
+        "- tangible_deliverable: 具体可交付成品与高搜索工具实操刚需（0=纯抽象心态道理, 1=录屏保姆级工具部署/成品教程）\n\n"
         "<video_content>\n" + json.dumps(payload, ensure_ascii=False) + "\n</video_content>"
     )
     try:
@@ -642,11 +673,15 @@ def extract_episode_features(data_root: Path, video_id: str, use_llm: bool = Fal
 
     # Shared zero-leakage physical normalization (matches heuristic_semantic_features & public_pretrain)
     vis_motion_norm, speech_energy_norm = normalize_physical_features(phys)
+    cut_rhythm_norm = round(min(1.0, max(0.0, float(phys.get("scene_cuts_per_min") or 0.0) / 15.0)), 3)
+    is_landscape = 1.0 if (float(phys.get("width") or 0) > float(phys.get("height") or 0) and float(phys.get("width") or 0) > 0) else 0.0
 
     if existing_override and isinstance(existing_override.get("features"), dict):
         feats = {k: round(float(existing_override["features"].get(k, 0.5)), 3) for k in FEATURE_NAMES}
         feats["visual_motion_norm"] = vis_motion_norm
         feats["speech_energy_norm"] = speech_energy_norm
+        feats["visual_cut_rhythm"] = cut_rhythm_norm
+        feats["screen_demo_format"] = round(min(1.0, is_landscape * (0.45 + 0.55 * float(feats.get("tutorial_actionability", 0.5)))), 3)
         feats["pace_sweet_spot"] = compute_pace_sweet_spot(phys["duration_sec"], speech_energy_norm)
         source = existing_override.get("source", "blind_visual_semantic")
     else:
@@ -659,6 +694,8 @@ def extract_episode_features(data_root: Path, video_id: str, use_llm: bool = Fal
                 source = "llm_content_only"
         feats["visual_motion_norm"] = vis_motion_norm
         feats["speech_energy_norm"] = speech_energy_norm
+        feats["visual_cut_rhythm"] = cut_rhythm_norm
+        feats["screen_demo_format"] = round(min(1.0, is_landscape * (0.45 + 0.55 * float(feats.get("tutorial_actionability", 0.5)))), 3)
         feats["pace_sweet_spot"] = compute_pace_sweet_spot(phys["duration_sec"], feats["speech_energy_norm"])
 
     return {
@@ -893,7 +930,7 @@ def _inv_transform_y(tval: float, mode: str, cmin: float, cmax: float) -> float:
 
 
 def _make_prior(profile: str = "v0_general", public_priors: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Tuple[float, Dict[str, float], float]]]:
-    if profile == "v0_general" or str(profile or "").startswith("v1_nn"):
+    if profile == "v0_general" or str(profile or "").startswith(("v1_nn", "v2_nn")):
         return ZERO_SHOT_PRIORS
     if profile == "v0_public_pretrained" and public_priors:
         # Transfer follower-agnostic public ratio slopes (save/like, share/like) from ALL 111 public XHS notes
@@ -1200,8 +1237,8 @@ def fit_full_model(
     public_priors: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     priors = _make_prior(prior_profile, public_priors=public_priors)
-    is_nn = str(prior_profile or "").startswith("v1_nn")
-    use_two_stage = prior_profile == "v1_nn_adaptive_2stage"
+    is_nn = str(prior_profile or "").startswith(("v1_nn", "v2_nn"))
+    use_two_stage = str(prior_profile or "").endswith("_2stage")
     models: Dict[str, Dict[str, Any]] = {}
     for plat in PLATFORMS:
         models[plat] = {}
@@ -1242,6 +1279,26 @@ def fit_full_model(
                         h_delta = None
                     else:
                         plat_lam = max(float(lam) * 8.0, 25.0)
+                        h_delta = None
+                elif prior_profile == "v2_nn_balanced_2stage":
+                    if plat == "xhs":
+                        plat_lam = float(lam)
+                        h_delta = 0.9 if (mode == "log" or is_ratio_target) else 8.0
+                    elif plat == "dy":
+                        plat_lam = max(float(lam) * 1.8, 3.5)
+                        h_delta = 1.2 if (mode == "log" or is_ratio_target) else 8.0
+                    else:
+                        plat_lam = max(float(lam) * 6.0, 18.0)
+                        h_delta = None
+                elif prior_profile == "v2_nn_huber_2stage":
+                    if plat == "xhs":
+                        plat_lam = float(lam)
+                        h_delta = 0.85 if (mode == "log" or is_ratio_target) else 8.0
+                    elif plat == "dy":
+                        plat_lam = max(float(lam) * 1.2, 2.5)
+                        h_delta = 1.0 if (mode == "log" or is_ratio_target) else 8.0
+                    else:
+                        plat_lam = max(float(lam) * 6.0, 18.0)
                         h_delta = None
                 if is_ratio_target:
                     plat_lam = plat_lam * 2.0
@@ -1382,10 +1439,10 @@ def _eval_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
                 continue
             p50 = float(pr["p50"])
             act = float(ac)
-            le = abs(math.log1p(p50) - math.log1p(act))
+            le = abs(math.log1p(max(0.0, p50)) - math.log1p(max(0.0, act)))
             sm = abs(p50 - act) / ((abs(p50) + abs(act)) / 2.0 + 1e-6)
             hit = 1 if _hit_status(p50, act, primary_key) == "hit" else 0
-            w2x = 1 if (act + 1.0) / (p50 + 1.0) <= 2.0 and (p50 + 1.0) / (act + 1.0) <= 2.0 else 0
+            w2x = 1 if (max(0.0, act) + 1.0) / (max(0.0, p50) + 1.0) <= 2.0 and (max(0.0, p50) + 1.0) / (max(0.0, act) + 1.0) <= 2.0 else 0
             p_errs.append(sm)
             p_log_errs.append(le)
             p_hits.append(hit)
@@ -1421,7 +1478,7 @@ def _eval_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
                 hits.append(1 if _hit_status(p50, act, tkey) == "hit" else 0)
                 errs.append(abs(p50 - act) / ((abs(p50) + abs(act)) / 2.0 + 1e-6))
                 if is_log:
-                    log_es.append(abs(math.log1p(p50) - math.log1p(act)))
+                    log_es.append(abs(math.log1p(max(0.0, p50)) - math.log1p(max(0.0, act))))
         if not ps:
             return {"n": 0, "mae": None, "rho": None, "band_hit_pct": None, "mdape_pct": None, "log_mae": None}
         return {
@@ -1689,6 +1746,11 @@ def run_full_training_experiment(data_root: Path, bump_version: bool = False, re
         ("R11", "content_11_clean", 3.0, "v1_nn_adaptive", "平台自适应非负11特征(λ=3.0)"),
         ("R12", "content_13_nn", 2.5, "v1_nn_adaptive_2stage", "平台自适应+两阶段转化13特征(λ=2.5)"),
         ("R13", "content_11_clean", 3.0, "v1_nn_adaptive_2stage", "平台自适应+两阶段转化11特征(λ=3.0)"),
+        ("R14", "td_focused_9", 2.0, "v1_nn_adaptive_2stage", "MP4物理+TD核心9特征自适应两阶段(λ=2.0)"),
+        ("R15", "td_focused_9", 1.5, "v1_nn_adaptive_2stage", "MP4物理+TD核心9特征自适应两阶段(λ=1.5)"),
+        ("R16", "td_focused_9", 2.5, "v2_nn_balanced_2stage", "MP4物理+TD核心9特征均衡两阶段(λ=2.5)"),
+        ("R17", "td_focused_9", 1.5, "v2_nn_huber_2stage", "MP4物理+TD核心9特征Huber两阶段(λ=1.5)"),
+        ("R18", "v2_td_monotone_11", 3.0, "v1_nn_adaptive_2stage", "MP4物理+TD单调11特征两阶段(λ=3.0)"),
     ]
     # Also test regularization sweep around best subset
     rounds: List[Dict[str, Any]] = []
@@ -1730,13 +1792,14 @@ def run_full_training_experiment(data_root: Path, bump_version: bool = False, re
 
     assert best_cfg is not None
     b_sname, b_fnames, b_lam, b_prof, _ = best_cfg
-    for idx, lam_try in enumerate((1.8, 4.0, 6.0), start=14):
+    next_r = len(candidates) + 1
+    for idx, lam_try in enumerate((1.2, 2.5, 4.0), start=next_r):
         _eval_and_record(f"R{idx}", b_sname, b_fnames, lam_try, b_prof, f"{b_sname}正则细扫(λ={lam_try})", use_pub=False)
 
     b_sname, b_fnames, b_lam, b_prof, _ = best_cfg
     extra_trials = []
     if pub_priors:
-        extra_trials.append(("R17", "all_12", FEATURE_SUBSETS["all_12"], 2.5, "v0_public_pretrained", "公域预训练(12特征·λ=2.5)", True))
+        extra_trials.append((f"R{next_r + 3}", "all_12", FEATURE_SUBSETS["all_12"], 2.5, "v0_public_pretrained", "公域预训练(12特征·λ=2.5)", True))
     for rid, tsname, tfnames, tlam, tprof, tdesc, use_p in extra_trials:
         _eval_and_record(rid, tsname, tfnames, tlam, tprof, tdesc, use_pub=use_p)
 
