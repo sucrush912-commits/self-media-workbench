@@ -5402,20 +5402,157 @@ function showPredModelModal() {
   `, 'pred-dlg');
 }
 
+function showArticlePredDetailModal(aid) {
+  const art = (state?.article_predictions || []).find(a => a.id === aid);
+  if (!art) return toast('暂无文章预测记录');
+  const p = art.predictions || {};
+  const feats = art.features || {};
+  const labels = art.feature_labels || {};
+  const platSpecs = [];
+  if (p.xhs) platSpecs.push(['xhs', '小红书图文', [['views', '阅读/曝光'], ['likes', '点赞数'], ['fans', '涨粉数']]]);
+  if (p.dy) platSpecs.push(['dy', '抖音图文', [['plays', '阅读/播放'], ['likes', '点赞数'], ['fans', '涨粉数']]]);
+  if (p.gzh) platSpecs.push(['gzh', '微信公众号', [['views', '阅读数'], ['likes', '点赞数'], ['shares', '转发数']]]);
+
+  const tablesHtml = platSpecs.map(([pk, pname, cols]) => {
+    const pp = p[pk] || {};
+    return `<div class="pred-m-sec">
+      <div class="pred-m-sh"><b>${pname}</b><span>定时 ${h(_fmtShortSched(art.scheduled_at) || '待定')}</span></div>
+      <div class="pred-m-grid">${cols.map(([k, lbl]) => {
+        const it = pp[k];
+        if (!it) return '';
+        const pref = k === 'fans' ? '+' : '';
+        return `<div class="pred-m-cell is-core">
+          <span>${lbl}</span>
+          <b class="num">${pref}${it.p50}</b>
+          <small class="num">范围 ${pref}${it.p20}–${it.p80}</small>
+        </div>`;
+      }).join('')}</div>
+    </div>`;
+  }).join('');
+
+  const fBars = Object.entries(feats).map(([k, v]) => {
+    const pct = Math.round(Math.max(0, Math.min(1, Number(v) || 0)) * 100);
+    return `<div class="pred-fbar">
+      <span class="pred-flbl">${h(labels[k] || k)}</span>
+      <div class="pred-ftrack"><i style="width:${pct}%"></i></div>
+      <span class="pred-fval num">${Number(v).toFixed(2)}</span>
+    </div>`;
+  }).join('');
+
+  openModal(`
+    <div class="modal-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <h3>${h(art.channel_label || '图文')} · ${h(art.title)}</h3>
+        <span class="tag tag-xs purple">定时 ${h(_fmtShortSched(art.scheduled_at) || '待定')}</span>
+        <span class="tag tag-xs">${h(art.model_version || 'article_v1')}</span>
+      </div>
+      <button type="button" class="x" data-action="close-modal">×</button>
+    </div>
+    <div class="card-note" style="margin-bottom:10px">${h(art.prior_note || '独立图文预测轨（与视频模型隔离）')} · 正文 ${compact(art.word_count)} 字</div>
+    ${tablesHtml}
+    <div class="pred-m-sec">
+      <div class="pred-m-sh"><b>6 维内容文本评分（0–1，不混入视频特征）</b></div>
+      <div class="pred-fbars">${fBars}</div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" class="btn" data-action="close-modal">关闭</button>
+      <button type="button" class="btn btn-dark" data-art-pred-run="${h(art.id)}">刷新文章预测</button>
+    </div>
+  `, 'pred-dlg');
+}
+
+function renderArticleCompareRow(art) {
+  const p = art.predictions || {};
+  const busy = predictingVid === art.id;
+  const isGzhOnly = art.channel === 'gzh' || (Object.keys(p).length === 1 && Boolean(p.gzh));
+  const schedTxt = art.scheduled_at ? `定时 ${_fmtShortSched(art.scheduled_at)}` : '已定时';
+  const platBadge = (art.scheduled_platforms || []).map(k => ({ xhs: '红', dy: '抖', gzh: '公', x: 'X' }[k] || k)).join('/');
+  const rows = [];
+  if (p.xhs) rows.push({ name: '小红书', cls: 'is-xhs', col1: p.xhs.views, col2: p.xhs.likes, col3: p.xhs.fans, col3Pref: '+' });
+  if (p.dy) rows.push({ name: '抖音', cls: 'is-dy', col1: p.dy.plays, col2: p.dy.likes, col3: p.dy.fans, col3Pref: '+' });
+  if (p.gzh) rows.push({ name: '公众号', cls: 'is-gzh', col1: p.gzh.views, col2: p.gzh.likes, col3: p.gzh.shares, col3Pref: '' });
+
+  const bmLeft = `<div class="cmp-card cmp-bm-card is-empty"><div>
+    <div style="font-weight:var(--fw-bold);color:var(--ink-2)">图文独立轨道</div>
+    <div class="card-note" style="margin-top:4px">与视频模型隔离 · ${h(isGzhOnly ? '21篇公众号先验' : '冷启动先验')}</div>
+  </div></div>`;
+
+  const myCard = `<article class="cmp-card cmp-my-card">
+    ${renderCoverBox(art.cover_url, 'cmp-thumb', art.title)}
+    <div class="cmp-card-body">
+      <div class="cmp-card-top">
+        <span class="tag tag-xs purple">${h(art.channel_label || '图文')} · 定时待发</span>
+        <span class="tag tag-xs">${compact(art.word_count)} 字</span>
+      </div>
+      <div class="cmp-title" title="${h(art.title)}">${h(art.title)}</div>
+      <div class="cmp-meta"><span>${h(schedTxt)}${platBadge ? ` (${h(platBadge)})` : ''}</span></div>
+      <div class="cmp-acts">
+        <button type="button" class="btn btn-sm" data-jump-article="${h(art.filename)}">文字审批 ›</button>
+      </div>
+    </div>
+  </article>`;
+
+  const predCard = `<aside class="cmp-pred-card">
+    <div class="cmp-pred-head">
+      <div class="cmp-pred-hl">
+        <span class="cmp-pred-title">图文预测</span>
+        <span class="cmp-pred-ver">${h(art.model_version || 'article_v1')}</span>
+      </div>
+      <span class="tag tag-xs purple">${h(schedTxt)}</span>
+    </div>
+    <div class="cmp-pred-grid">
+      <div class="cpg-head"><span>平台</span><span></span><span>${isGzhOnly ? '阅读数' : '阅读/播'}</span><span>点赞数</span><span>${isGzhOnly ? '转发数' : '涨粉数'}</span></div>
+      ${rows.map(r => `<div class="cpg-block ${r.cls}">
+        <div class="cpg-plat-col"><span class="cpg-plat"><i></i>${r.name}</span></div>
+        <div class="cpg-lines">
+          <div class="cpg-line is-pred">
+            <em class="cpg-k is-pred">预</em>
+            <span class="cpg-pre num">${r.col1 ? compact(r.col1.p50) : '—'}</span>
+            <span class="cpg-pre num">${r.col2 ? compact(r.col2.p50) : '—'}</span>
+            <span class="cpg-pre num">${r.col3 ? `${r.col3Pref}${compact(r.col3.p50)}` : '—'}</span>
+          </div>
+          <div class="cpg-line is-sub">
+            <em class="cpg-k is-rng">围</em>
+            <span class="cpg-rng num">${r.col1 ? `${compact(r.col1.p20)}–${compact(r.col1.p80)}` : '—'}</span>
+            <span class="cpg-rng num">${r.col2 ? `${compact(r.col2.p20)}–${compact(r.col2.p80)}` : '—'}</span>
+            <span class="cpg-rng num">${r.col3 ? `${r.col3Pref}${compact(r.col3.p20)}–${compact(r.col3.p80)}` : '—'}</span>
+          </div>
+        </div>
+      </div>`).join('')}
+    </div>
+    <div class="cmp-pred-foot">
+      <div class="cpg-legend"><span class="is-rng">围＝冷启动参考范围</span></div>
+      <div class="cmp-pred-btns">
+        <button type="button" class="btn btn-sm" data-art-pred-detail="${h(art.id)}">详情</button>
+        <button type="button" class="btn btn-sm" data-art-pred-run="${h(art.id)}" ${busy ? 'disabled' : ''}>${busy ? '重算中…' : '刷新预测'}</button>
+      </div>
+    </div>
+  </aside>`;
+
+  return `<section class="cmp-flow-row" id="cmpRowArt_${h(art.filename)}">
+    <div class="cmp-bm-stack">${bmLeft}</div>
+    <div class="cmp-conn-col" aria-hidden="true"></div>
+    <div class="cmp-my-col">${myCard}</div>
+    <div class="cmp-pred-conn" aria-hidden="true"></div>
+    <div class="cmp-pred-col">${predCard}</div>
+    <svg class="cmp-svg-arrows" aria-hidden="true"></svg>
+  </section>`;
+}
+
 function renderEpisodeCompare(subNav, ctxs) {
   const epNum = ep => Number(ep?.num) || Number(String(ep?.video_id || ep?.folder_name || '').match(/\d+/)?.[0]) || 0;
-  const eps = [...allEpisodes()]
-    .filter(ep => _isCompareEpisode(ep))
-    .sort((a, b) => {
-      const sa = a.stage === 'published' ? 1 : 0;
-      const sb = b.stage === 'published' ? 1 : 0;
-      if (sa !== sb) return sa - sb;
-      if (sa === 0) {
-        return String(a.scheduled_publish_at || '').localeCompare(String(b.scheduled_publish_at || '')) || epNum(a) - epNum(b);
-      }
-      return epNum(b) - epNum(a) || String(b.date || '').localeCompare(String(a.date || ''));
-    });
-  if (!eps.length) {
+  const schedArts = (state?.article_predictions || []).filter(a => a && a.predictions);
+  const eps = [...allEpisodes()].filter(ep => _isCompareEpisode(ep));
+  const schedEps = eps.filter(ep => ep.stage !== 'published');
+  const pubEps = eps.filter(ep => ep.stage === 'published')
+    .sort((a, b) => epNum(b) - epNum(a) || String(b.date || '').localeCompare(String(a.date || '')));
+
+  const upcomingItems = [
+    ...schedEps.map(ep => ({ kind: 'video', schedKey: String(ep.scheduled_publish_at || '9999').replace('T', ' ').slice(0, 16), ep })),
+    ...schedArts.map(art => ({ kind: 'article', schedKey: String(art.scheduled_at || '9999').replace('T', ' ').slice(0, 16), art })),
+  ].sort((a, b) => a.schedKey.localeCompare(b.schedKey));
+
+  if (!upcomingItems.length && !pubEps.length) {
     return subNav + `<div class="card" style="text-align:center;padding:46px 20px;color:var(--muted)">暂无已发布或已定时作品可对照</div>`;
   }
   const dashMap = new Map((state.dashboard?.videos || []).map(v => [v.id, v]));
@@ -5424,7 +5561,7 @@ function renderEpisodeCompare(subNav, ctxs) {
     : (ep.scheduled_publish_at ? ['定时待发', 'purple'] : (ep.stage === 'ready' ? ['待发布', 'blue'] : ['生产中', 'amber']));
 
   const profileMapsMemo = buildTokenizedProfileMaps();
-  const rowsHtml = eps.map(ep => {
+  const renderVideoRow = ep => {
     const epKey = `${ep.stage}:${ep.folder_name}`;
     const [stLbl, stCls] = stageBadge(ep);
     const { items: benchList, regBench } = buildEpisodeCompareBenchmarks(ep, ctxs);
@@ -5500,7 +5637,12 @@ function renderEpisodeCompare(subNav, ctxs) {
       <div class="cmp-pred-col">${predCardHtml}</div>
       <svg class="cmp-svg-arrows" aria-hidden="true"></svg>
     </section>`;
-  }).join('');
+  };
+
+  const rowsHtml = [
+    ...upcomingItems.map(it => it.kind === 'article' ? renderArticleCompareRow(it.art) : renderVideoRow(it.ep)),
+    ...pubEps.map(ep => renderVideoRow(ep)),
+  ].join('');
 
   return subNav + `<div class="cmp-board">${rowsHtml}</div>`;
 }
@@ -5555,7 +5697,7 @@ function renderTopics() {
   })();
   const allEps = allEpisodes();
 
-  const pubEpsCnt = allEps.filter(ep => _isCompareEpisode(ep)).length;
+  const pubEpsCnt = allEps.filter(ep => _isCompareEpisode(ep)).length + (state?.article_predictions || []).filter(a => a && a.predictions).length;
   const prepEps = (state?.pipeline?.producing || []).filter(ep => !ep.scheduled_publish_at);
   const subNav = `<div class="bench-head">
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -9272,6 +9414,32 @@ document.addEventListener('click', async e => {
     }
     if (btn.dataset.predDetail) {
       return showPredDetailModal(btn.dataset.predDetail);
+    }
+    if (btn.dataset.artPredDetail) {
+      return showArticlePredDetailModal(btn.dataset.artPredDetail);
+    }
+    if (btn.dataset.artPredRun) {
+      const aid = btn.dataset.artPredRun;
+      const art = (state?.article_predictions || []).find(a => a.id === aid);
+      if (!art || predictingVid) return;
+      predictingVid = aid;
+      render();
+      try {
+        await post('/api/articles/predict', { stage: art.stage || 'scheduled', filename: art.filename });
+        await loadState();
+        if ($('modal')?.open && $('modal')?.querySelector(`[data-art-pred-run="${aid}"]`)) showArticlePredDetailModal(aid);
+        toast('已刷新文章预测');
+      } finally {
+        predictingVid = '';
+        render();
+      }
+      return;
+    }
+    if (btn.dataset.jumpArticle) {
+      tab = 'articles';
+      artStage = 'scheduled';
+      render();
+      return;
     }
     if (btn.dataset.predRun) {
       const vid = btn.dataset.predRun;

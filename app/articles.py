@@ -1005,3 +1005,227 @@ def prefill_article_browser(
             except Exception:
                 pass
     return res_obj
+
+
+# ---------------- Independent Article Prediction Track (article_v1) ----------------
+# Strictly isolated from video prediction.py (v17.0.0) so text posts NEVER pollute video weights.
+
+ARTICLE_FEATURE_LABELS: Dict[str, str] = {
+    "title_hook_clarity": "标题情绪/钩子",
+    "save_value_density": "收藏干货/可抄度",
+    "emotional_resonance": "真实叙事共鸣",
+    "share_trigger_score": "节点/转发社交币",
+    "structure_scannability": "排版扫读节奏",
+    "topic_specificity": "AI具体场景浓度",
+}
+
+
+def _article_pred_file(data_root: Path) -> Path:
+    return Path(data_root).resolve() / "prediction" / "article_predictions.json"
+
+
+def _load_article_preds(data_root: Path) -> Dict[str, Any]:
+    p = _article_pred_file(data_root)
+    if not p.is_file():
+        return {}
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_article_preds(data_root: Path, doc: Dict[str, Any]) -> None:
+    p = _article_pred_file(data_root)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(p, doc)
+
+
+def _load_gzh_baseline(data_root: Path) -> Dict[str, float]:
+    """Read real historical GZH medians from social_platforms.json (strictly account baseline)."""
+    import math
+    sp_path = Path(data_root).resolve() / "social_platforms.json"
+    views, likes, shares = [], [], []
+    if sp_path.is_file():
+        try:
+            sp = json.loads(sp_path.read_text(encoding="utf-8"))
+            for it in (sp.get("gzh") or {}).get("items") or []:
+                if it.get("views") is not None:
+                    views.append(max(1.0, float(it["views"])))
+                if it.get("likes") is not None:
+                    likes.append(max(0.0, float(it["likes"])))
+                if it.get("shares") is not None:
+                    shares.append(max(0.0, float(it["shares"])))
+        except Exception:
+            pass
+    if views:
+        views.sort()
+        likes.sort()
+        shares.sort()
+        med_v = views[len(views) // 2]
+        med_l = likes[len(likes) // 2] if likes else 5.0
+        med_s = shares[len(shares) // 2] if shares else 3.0
+        return {"n": float(len(views)), "log_views": math.log1p(med_v), "log_likes": math.log1p(med_l), "log_shares": math.log1p(med_s)}
+    return {"n": 0.0, "log_views": math.log1p(45.0), "log_likes": math.log1p(5.0), "log_shares": math.log1p(3.0)}
+
+
+def score_article_content(title: str, body: str, has_cover: bool = False) -> Dict[str, float]:
+    """Deterministic zero-leakage text feature scorer for articles & graphic posts (0.0-1.0)."""
+    clean_body = str(body or "")
+    low_t = str(title or "").lower()
+    low_all = f"{title}\n{clean_body}".lower()
+    chars = len(re.sub(r"\s+", "", clean_body))
+
+    hook_kw = ("看哭", "泪流满面", "100条", "感悟", "复盘", "裸辞", "转行", "年终", "写了一封信", "年终信", "25岁", "真相", "别再", "血泪", "sop", "完整", "清单", "提示词")
+    save_kw = ("提示词", "直接发给", "模板", "步骤", "清单", "指南", "sop", "1.", "2.", "3.", "10.", "一、", "二、", "三、", "可复制", "干货", "方法", "原则")
+    emo_kw = ("流泪", "看哭", "回头看", "这一年", "自己", "成长", "焦虑", "迷茫", "坚持", "相信", "重构", "陪伴", "真实", "崩溃", "清醒", "感恩", "25岁")
+    share_kw = ("2026", "2027", "年终", "年度", "跨年", "100条", "一封信", "转行", "裸辞", "赚钱", "商业", "个人ip", "副业", "出海")
+    tool_kw = ("gpt", "chatgpt", "claude", "codex", "ai", "agent", "skill", "obsidian", "工作流", "提示词", "模型", "出海", "自媒体")
+
+    h_hits = sum(1 for k in hook_kw if k in low_t) + (1 if re.search(r"\d+", low_t) else 0)
+    s_hits = sum(1 for k in save_kw if k in low_all)
+    e_hits = sum(1 for k in emo_kw if k in low_all)
+    sh_hits = sum(1 for k in share_kw if k in low_all)
+    t_hits = sum(1 for k in tool_kw if k in low_all)
+
+    # Scannability: numbered items, headings, short paragraphs
+    paras = [p.strip() for p in clean_body.splitlines() if p.strip()]
+    avg_para = (chars / max(1, len(paras))) if paras else 200.0
+    numbered = len(re.findall(r"(?m)^\s*(?:\d+[\.\、]|[一二三四五六七八九十]+、|###?\s+)", clean_body))
+    scan_base = 0.35 + (0.25 if avg_para <= 90 else (0.15 if avg_para <= 150 else 0.05)) + min(0.30, numbered * 0.03) + (0.10 if has_cover else 0.0)
+
+    return {
+        "title_hook_clarity": round(min(0.96, max(0.25, 0.38 + h_hits * 0.14)), 3),
+        "save_value_density": round(min(0.96, max(0.20, 0.25 + min(s_hits, 9) * 0.075 + (0.12 if numbered >= 8 else 0.0))), 3),
+        "emotional_resonance": round(min(0.96, max(0.20, 0.25 + min(e_hits, 10) * 0.07)), 3),
+        "share_trigger_score": round(min(0.96, max(0.22, 0.28 + min(sh_hits, 8) * 0.08)), 3),
+        "structure_scannability": round(min(0.96, max(0.25, scan_base)), 3),
+        "topic_specificity": round(min(0.96, max(0.18, 0.24 + min(t_hits, 8) * 0.08)), 3),
+    }
+
+
+def _pack_art_metric(mu: float, sig: float, cmin: int, cmax: int) -> Dict[str, int]:
+    import math
+    z = 0.90  # honest wide cold-start P20-P80 interval
+    p50 = int(round(max(cmin, min(cmax, math.expm1(max(-1.0, min(14.0, mu)))))))
+    p20 = int(round(max(cmin, min(cmax, math.expm1(max(-1.0, min(14.0, mu - z * sig)))))))
+    p80 = int(round(max(cmin, min(cmax, math.expm1(max(-1.0, min(14.0, mu + z * sig)))))))
+    return {"p20": p20, "p50": p50, "p80": p80}
+
+
+def predict_article(data_root: Path, stage: str, filename: str, force: bool = False) -> Dict[str, Any]:
+    """Generate/refresh independent article_v1 72h prediction for a scheduled or draft article."""
+    art = read_article(data_root, stage, filename)
+    aid = art["id"]
+    store_doc = _load_article_preds(data_root)
+    if not force and aid in store_doc and store_doc[aid].get("predictions"):
+        return store_doc[aid]
+
+    feats = score_article_content(art["title"], art["content"], has_cover=bool(art.get("cover_name")))
+    ch = art.get("channel") or "gzh"
+    plats = list(art.get("scheduled_platforms") or [])
+    if not plats:
+        if ch == "xhs_dy":
+            plats = ["xhs", "dy"]
+        elif ch == "x":
+            plats = ["x"]
+        else:
+            plats = ["gzh"]
+
+    gzh_base = _load_gzh_baseline(data_root)
+    # Centered composite score around 0.55 neutral anchor
+    xhs_delta = (
+        1.15 * (feats["save_value_density"] - 0.55)
+        + 0.95 * (feats["title_hook_clarity"] - 0.55)
+        + 0.80 * (feats["emotional_resonance"] - 0.55)
+        + 0.55 * (feats["share_trigger_score"] - 0.55)
+        + 0.35 * (feats["structure_scannability"] - 0.55)
+    )
+    dy_delta = (
+        1.05 * (feats["emotional_resonance"] - 0.55)
+        + 0.95 * (feats["share_trigger_score"] - 0.55)
+        + 0.85 * (feats["title_hook_clarity"] - 0.55)
+        + 0.60 * (feats["save_value_density"] - 0.55)
+        + 0.30 * (feats["topic_specificity"] - 0.55)
+    )
+    gzh_delta = (
+        0.95 * (feats["emotional_resonance"] - 0.55)
+        + 0.85 * (feats["share_trigger_score"] - 0.55)
+        + 0.70 * (feats["save_value_density"] - 0.55)
+        + 0.50 * (feats["title_hook_clarity"] - 0.55)
+    )
+
+    preds: Dict[str, Any] = {}
+    if "xhs" in plats:
+        mu_v = 5.65 + xhs_delta
+        preds["xhs"] = {
+            "views": _pack_art_metric(mu_v, 0.85, 30, 100000),
+            "likes": _pack_art_metric(mu_v - 3.05 + 0.35 * (feats["save_value_density"] - 0.55), 0.90, 0, 20000),
+            "fans": _pack_art_metric(mu_v - 4.75 + 0.30 * (feats["save_value_density"] - 0.55), 0.95, 0, 5000),
+        }
+    if "dy" in plats:
+        mu_p = 7.15 + dy_delta
+        preds["dy"] = {
+            "plays": _pack_art_metric(mu_p, 0.95, 80, 300000),
+            "likes": _pack_art_metric(mu_p - 3.65 + 0.30 * (feats["emotional_resonance"] - 0.55), 0.95, 0, 30000),
+            "fans": _pack_art_metric(mu_p - 5.55 + 0.25 * (feats["share_trigger_score"] - 0.55), 1.00, 0, 5000),
+        }
+    if "gzh" in plats:
+        mu_g = gzh_base["log_views"] + 0.45 + gzh_delta
+        preds["gzh"] = {
+            "views": _pack_art_metric(mu_g, 0.72, 10, 50000),
+            "likes": _pack_art_metric(gzh_base["log_likes"] + 0.25 + 0.75 * gzh_delta, 0.70, 0, 5000),
+            "shares": _pack_art_metric(gzh_base["log_shares"] + 0.25 + 0.85 * gzh_delta, 0.75, 0, 5000),
+        }
+
+    is_gzh_only = plats == ["gzh"]
+    prior_note = (
+        f"基于公众号 {int(gzh_base['n'])} 篇历史中位阅读先验（独立文字轨，不混入视频模型）"
+        if is_gzh_only and gzh_base["n"] > 0
+        else "图文冷启动先验（独立文字轨，待攒 5 篇红抖图文 T+3 实测后开启独立校准）"
+    )
+    rec = {
+        "id": aid,
+        "kind": "article",
+        "stage": stage,
+        "filename": filename,
+        "title": art["title"],
+        "channel": ch,
+        "channel_label": art["channel_label"],
+        "word_count": art["word_count"],
+        "cover_url": art.get("cover_url") or "",
+        "scheduled_at": art.get("scheduled_at") or "",
+        "scheduled_platforms": plats,
+        "model_version": "article_v1",
+        "prior_note": prior_note,
+        "features": feats,
+        "feature_labels": ARTICLE_FEATURE_LABELS,
+        "predictions": preds,
+        "predicted_at": now(),
+    }
+    store_doc[aid] = rec
+    _save_article_preds(data_root, store_doc)
+    return rec
+
+
+def list_scheduled_article_predictions(data_root: Path) -> List[Dict[str, Any]]:
+    """Return article_v1 predictions for all scheduled articles (03_已定时/), auto-generating if missing."""
+    listed = list_articles(data_root)
+    out: List[Dict[str, Any]] = []
+    for item in listed.get("scheduled") or []:
+        try:
+            rec = predict_article(data_root, "scheduled", item["filename"], force=False)
+            # Keep live metadata (title/cover/schedule) fresh in case article was edited
+            rec = {
+                **rec,
+                "title": item["title"],
+                "cover_url": item.get("cover_url") or rec.get("cover_url") or "",
+                "word_count": item.get("word_count") or rec.get("word_count") or 0,
+                "scheduled_at": item.get("scheduled_at") or rec.get("scheduled_at") or "",
+                "scheduled_platforms": item.get("scheduled_platforms") or rec.get("scheduled_platforms") or [],
+            }
+            out.append(rec)
+        except Exception:
+            continue
+    out.sort(key=lambda x: str(x.get("scheduled_at") or "9999"))
+    return out

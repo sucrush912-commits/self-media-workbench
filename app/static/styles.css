@@ -1053,6 +1053,7 @@ video::-webkit-media-controls-fullscreen-button{display:none !important}
 .cpg-block.is-dy .cpg-plat i{background:var(--dy)}
 .cpg-block.is-wx .cpg-plat i{background:var(--wx)}
 .cpg-block.is-bili .cpg-plat i{background:var(--bili)}
+.cpg-block.is-gzh .cpg-plat i{background:#07c160}
 .cpg-lines{display:grid;gap:2px;min-width:0}
 .cpg-line{
   display:grid;

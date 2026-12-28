@@ -686,6 +686,7 @@ def serve(root, port=0, builder=None, workspace=None):
                         benchmarks=benchmarks,
                         ratchet=ratchet,
                         prediction=prediction.get_ui_payload(root, compact=True),
+                        article_predictions=articles.list_scheduled_article_predictions(root),
                         growth_picks=_load_growth_picks_summary(root, full=False),
                         tikhub_guard=store.tikhub_status(),
                         sample_brief=sponsor.SAMPLE_BRIEF,
@@ -1700,6 +1701,14 @@ def serve(root, port=0, builder=None, workspace=None):
                         root,
                         filename=str(payload.get("filename") or "").strip(),
                         stage=str(payload.get("stage") or "draft").strip(),
+                    )
+                    return self.reply(res)
+                if route_path == "/api/articles/predict":
+                    res = articles.predict_article(
+                        root,
+                        stage=str(payload.get("stage") or "scheduled").strip(),
+                        filename=str(payload.get("filename") or "").strip(),
+                        force=True,
                     )
                     return self.reply(res)
                 if route_path == "/api/pipeline/archive":
