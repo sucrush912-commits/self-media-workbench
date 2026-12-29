@@ -255,6 +255,8 @@ await p.cdp("Page.addScriptToEvaluateOnNewDocument", {
         /\\/api\\/galaxy\\/v2\\/creator\\/datacenter\\/audience\\/view\\/periods/,
         /\\/api\\/galaxy\\/creator\\/data\\/fans\\/overall_new/,
         /\\/api\\/galaxy\\/creator\\/data\\/active_fans_new/,
+        /\\/api\\/galaxy\\/creator\\/data\\/fans_portrait_new/,
+        /\\/api\\/galaxy\\/creator\\/data\\/fans_source/,
         /\\/api\\/galaxy\\/creator\\/datacenter\\/note\\/analyze\\/list/,
         /\\/api\\/galaxy\\/v2\\/creator\\/note\\/user\\/posted/,
         /\\/api\\/galaxy\\/creator\\/datacenter\\/note\\/base/,
@@ -278,6 +280,7 @@ await p.cdp("Page.addScriptToEvaluateOnNewDocument", {
         /\\/dp\\/douyin\\/v1\\/creator\\/item\\/author_diagnosis/,
         /\\/janus\\/douyin\\/creator\\/data\\/overview\\/dashboard/,
         /\\/janus\\/douyin\\/creator\\/data\\/overview\\/item_contribution_top/,
+        /\\/janus\\/douyin\\/creator\\/bff\\/data\\/fans\\/summary\\/v2/,
         /\\/janus\\/douyin\\/creator\\/pc\\/work_list/,
         /\\/web\\/api\\/creator\\/item\\/list/,
         /\\/web\\/api\\/creator\\/item\\/mget/,
@@ -613,20 +616,33 @@ try {
           xhs.missing_apis = [...(xhs.missing_apis || []), ...abAll.missing.map(m => `xhs:${m}`)];
         }
 
-        // 1.5 粉丝数据（等齐 fans/overall_new 与 active_fans_new，缺失则刷新重试并合并）
+        // 1.5 粉丝数据（等齐 overall_new / active_fans_new / fans_portrait_new / fans_source）
         await humanWait(1200, 2500);
         const fanAll = await navWithApis(
           "https://creator.xiaohongshu.com/statistics/fans-data?source=official",
           [
             { name: "fans_overall", re: /fans\/overall_new/ },
             { name: "active_fans", re: /active_fans_new/ },
+            { name: "fans_portrait", re: /fans_portrait_new/ },
+            { name: "fans_source", re: /fans_source/ },
           ],
-          { waitMs: 12000, settleMin: 2000, settleMax: 3400 }
+          {
+            waitMs: 12000,
+            settleMin: 2000,
+            settleMax: 3400,
+            onAfterNav: async () => {
+              await p.evaluate(() => window.scrollTo(0, 1200)).catch(() => {});
+            },
+          }
         );
         const fo = fanAll.hits.fans_overall;
         const af = fanAll.hits.active_fans;
+        const fp = fanAll.hits.fans_portrait;
+        const fsrc = fanAll.hits.fans_source;
         if (fo) xhs.account.fans_overall = prunePayload(fo.data?.data);
         if (af) xhs.account.active_fans = prunePayload(af.data?.data);
+        if (fp) xhs.account.fans_portrait = prunePayload(fp.data?.data);
+        if (fsrc) xhs.account.fans_source = prunePayload(fsrc.data?.data);
         if (fanAll.missing.length) {
           xhs.missing_apis = [...(xhs.missing_apis || []), ...fanAll.missing.map(m => `xhs:${m}`)];
         }
@@ -1329,7 +1345,7 @@ try {
       }
 
       if (cfg.mode === "full") {
-        // 3.3 经营概况（等齐 4 个诊断/大盘接口，缺失则刷新重试并合并）
+        // 3.3 经营概况（等齐诊断/大盘/粉丝画像与来源接口，缺失则刷新重试并合并）
         await humanWait(1200, 2600);
         const dyOpAll = await navWithApis(
           "https://creator.douyin.com/creator-micro/data-center/operation",
@@ -1338,17 +1354,32 @@ try {
             { name: "dashboard_7d", re: /overview\/dashboard$/ },
             { name: "dashboard_fans_7d", re: /overview\/dashboard\/fans/ },
             { name: "top3", re: /item_contribution_top/ },
+            { name: "fans_summary", re: /bff\/data\/fans\/summary\/v2/ },
           ],
-          { waitMs: 12000, settleMin: 2400, settleMax: 3800 }
+          {
+            waitMs: 13000,
+            settleMin: 2400,
+            settleMax: 3800,
+            onAfterNav: async () => {
+              await p.evaluate(() => {
+                for (const el of document.querySelectorAll("*")) {
+                  if (el.scrollHeight > el.clientHeight + 100) el.scrollTop = el.scrollHeight;
+                }
+                window.scrollTo(0, 99999);
+              }).catch(() => {});
+            },
+          }
         );
         const ad = dyOpAll.hits.author_diagnosis;
         const db = dyOpAll.hits.dashboard_7d;
         const dbf = dyOpAll.hits.dashboard_fans_7d;
         const top3 = dyOpAll.hits.top3;
+        const fsum = dyOpAll.hits.fans_summary;
         if (ad) dy.account.author_diagnosis = prunePayload(ad.data?.data);
         if (db) dy.account.dashboard_7d = prunePayload(db.data);
         if (dbf) dy.account.dashboard_fans_7d = prunePayload(dbf.data);
         if (top3) dy.account.top3 = prunePayload(top3.data);
+        if (fsum) dy.account.fans_summary = prunePayload(fsum.data);
         if (dyOpAll.missing.length) {
           dy.missing_apis = [...(dy.missing_apis || []), ...dyOpAll.missing.map(m => `dy:${m}`)];
         }

@@ -2881,3 +2881,52 @@ button.scope-tag:hover{filter:brightness(.95)}
   .art-md-area{flex:none;height:480px;min-height:420px}
   .art-pub-scroll{flex:none;overflow:visible}
 }
+
+/* 全平台粉丝画像与来源 + 单条视频男女比 */
+.fp-board-card{margin-bottom:14px}
+.fp-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.fp-card{border:1px solid var(--border);border-radius:14px;background:var(--subtle);padding:12px 13px;display:flex;flex-direction:column;gap:10px;transition:border-color .15s,box-shadow .15s}
+.fp-card.is-focus{border-color:var(--blue);background:#fff;box-shadow:0 0 0 3px var(--blue-bg)}
+.fp-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.fp-brand{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-body);color:var(--ink)}
+.fp-fans{font-size:var(--fs-meta);font-weight:var(--fw-bold);color:var(--ink-2)}
+.fp-sec{display:flex;flex-direction:column;gap:5px}
+.fp-sec-lbl{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:var(--fs-xs);font-weight:var(--fw-medium);color:var(--muted)}
+.fp-sec-lbl em{font-style:normal;font-weight:400;opacity:.85}
+.fp-gender-wrap{display:flex;flex-direction:column;gap:5px}
+.fp-gender-nums{display:flex;align-items:center;gap:10px;font-size:var(--fs-meta)}
+.fp-gender-nums .is-f{color:#db2777}
+.fp-gender-nums .is-m{color:#2563eb}
+.fp-gender-nums .is-o{color:var(--muted);font-size:var(--fs-xs);margin-left:auto}
+.fp-gbar{display:flex;width:100%;height:7px;border-radius:999px;overflow:hidden;background:#e5e7eb;gap:1px}
+.fp-gbar.fp-gbar-xs{height:4px}
+.fp-gbar-f{display:block;height:100%;background:linear-gradient(90deg,#f472b6,#ec4899)}
+.fp-gbar-m{display:block;height:100%;background:linear-gradient(90deg,#60a5fa,#2563eb)}
+.fp-gbar-o{display:block;height:100%;background:#cbd5e1}
+.fp-note-box{font-size:var(--fs-xs);color:var(--muted);background:#fff;border:1px dashed var(--border-strong);border-radius:8px;padding:6px 8px;line-height:1.45}
+.fp-src-list{display:flex;flex-direction:column;gap:5px}
+.fp-src-row{display:grid;grid-template-columns:minmax(0,72px) 1fr auto;align-items:center;gap:6px;font-size:var(--fs-xs)}
+.fp-src-name{color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fp-src-track{height:5px;border-radius:999px;background:#e5e7eb;overflow:hidden}
+.fp-src-track i{display:block;height:100%;border-radius:999px;opacity:.82}
+.fp-src-pct{color:var(--ink);font-weight:var(--fw-medium);white-space:nowrap}
+.fp-src-pct em{font-style:normal;color:var(--muted);font-weight:400;margin-left:2px}
+.fp-meta{padding-top:8px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:4px;font-size:var(--fs-xs);line-height:1.45}
+.fp-meta>div{display:flex;align-items:baseline;gap:6px}
+.fp-meta span{color:var(--muted);flex-shrink:0}
+.fp-meta b{color:var(--ink-2);font-weight:var(--fw-medium);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fp-tag-gender{background:#fdf2f8;color:#be185d;border-color:rgba(219,39,119,.2)}
+.lab-g-td{white-space:nowrap;min-width:104px}
+.lab-g-cell{display:flex;flex-direction:column;gap:3px}
+.lab-g-line{display:flex;align-items:center;gap:5px;font-size:var(--fs-xs);line-height:1.2}
+.lab-g-line em{font-style:normal;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:4px;background:var(--subtle);border:1px solid var(--border);color:var(--muted);font-size:10px;font-weight:var(--fw-bold);flex-shrink:0}
+.lab-g-line .is-f{color:#db2777;font-weight:var(--fw-medium)}
+.lab-g-line .is-m{color:#2563eb;font-weight:var(--fw-medium)}
+.lab-g-na{font-size:var(--fs-xs);color:var(--muted)}
+.pc-gender-bar{margin-top:8px;padding-top:7px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:4px}
+.pc-g-txt{display:flex;align-items:center;justify-content:space-between;font-size:11px;line-height:1}
+.pc-g-txt i{font-style:normal;font-weight:var(--fw-medium)}
+.pc-g-txt .is-f{color:#db2777}
+.pc-g-txt .is-m{color:#2563eb}
+@media (max-width:1280px){.fp-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:680px){.fp-grid{grid-template-columns:1fr}}

@@ -476,6 +476,35 @@ def _build_video_diagnosis(v: Dict[str, Any], bm_all: Dict[str, Any]) -> Dict[st
     }
 
 
+def _extract_gender_summary(gender_rows: Any) -> Optional[Dict[str, Any]]:
+    """Summarize gender distribution rows into {female_pct, male_pct, other_pct, label}."""
+    if not isinstance(gender_rows, list) or not gender_rows:
+        return None
+    fem = male = other = 0.0
+    for it in gender_rows:
+        if not isinstance(it, dict):
+            continue
+        lbl = str(it.get("label") or it.get("title") or "").strip().lower()
+        val = _to_float(it.get("pct") if it.get("pct") is not None else it.get("value"))
+        if val is None:
+            continue
+        if "女" in lbl or lbl == "female":
+            fem += val
+        elif "男" in lbl or lbl == "male":
+            male += val
+        else:
+            other += val
+    if fem <= 0 and male <= 0:
+        return None
+    f_r = round(fem, 1)
+    m_r = round(male, 1)
+    o_r = round(other, 1) if other > 0 else 0.0
+    lbl = f"女 {f_r:g}% · 男 {m_r:g}%"
+    if o_r >= 1.0:
+        lbl += f" · 未知 {o_r:g}%"
+    return {"female_pct": f_r, "male_pct": m_r, "other_pct": o_r, "label": lbl}
+
+
 def _merge_detail_maps(base: Dict[str, Any], older: Dict[str, Any]) -> Dict[str, Any]:
     """Merge per-video detail dicts: newest snapshot wins, older backfills missing videos and missing sub-keys."""
     out = dict(base or {})
@@ -523,10 +552,13 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
     plats = raw.get("platforms") or {}
     acc = analysis.setdefault("account_summary", {})
 
-    # Backfill older snapshots' per-video details so videos outside the 7d active window retain full detail views
+    # Backfill older snapshots' per-video details & account portraits so morning/7d runs never lose history
     xhs_hist_details = dict((plats.get("xiaohongshu") or {}).get("note_details") or {})
     dy_hist_details = dict((plats.get("douyin") or {}).get("work_details") or {})
     wx_hist_details = dict((plats.get("wechat_channels") or {}).get("post_details") or {})
+    xhs_acc_raw = dict((plats.get("xiaohongshu") or {}).get("account") or {})
+    dy_acc_raw = dict((plats.get("douyin") or {}).get("account") or {})
+    wx_acc_raw = dict((plats.get("wechat_channels") or {}).get("account") or {})
     try:
         all_raw_snaps = sorted(
             [p for p in snap_dir.iterdir() if p.is_file() and re.match(r"^\d{4}-\d{2}-\d{2}\.json(?:\.gz)?$", p.name) and p != raw_path],
@@ -540,6 +572,16 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                 xhs_hist_details = _merge_detail_maps(xhs_hist_details, (oplats.get("xiaohongshu") or {}).get("note_details") or {})
                 dy_hist_details = _merge_detail_maps(dy_hist_details, (oplats.get("douyin") or {}).get("work_details") or {})
                 wx_hist_details = _merge_detail_maps(wx_hist_details, (oplats.get("wechat_channels") or {}).get("post_details") or {})
+                ox_acc = (oplats.get("xiaohongshu") or {}).get("account") or {}
+                for k in ("fans_portrait", "fans_source"):
+                    if not xhs_acc_raw.get(k) and ox_acc.get(k):
+                        xhs_acc_raw[k] = ox_acc[k]
+                od_acc = (oplats.get("douyin") or {}).get("account") or {}
+                if not dy_acc_raw.get("fans_summary") and od_acc.get("fans_summary"):
+                    dy_acc_raw["fans_summary"] = od_acc["fans_summary"]
+                ow_acc = (oplats.get("wechat_channels") or {}).get("account") or {}
+                if not wx_acc_raw.get("fans_trend") and ow_acc.get("fans_trend"):
+                    wx_acc_raw["fans_trend"] = ow_acc["fans_trend"]
             except Exception:
                 continue
     except Exception:
@@ -718,9 +760,35 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                     "analyse_infos": analyse_items,
                     "sources_full": sources_full,
                     "portrait_full": portrait_full,
+                    "gender_summary": _extract_gender_summary(portrait_full.get("gender")),
                     "daily_series": daily_series,
                     "diag5_text": {k: _strip_html_tags(val).replace("笔记诊断\n", "").replace("\n", " · ") for k, val in (nd_it.get("diag5_text") or {}).items()},
                 }
+                if xr["extra"]["gender_summary"]:
+                    xr["gender_summary"] = xr["extra"]["gender_summary"]
+        # Account-level XHS fans portrait & fans source
+        xhs_acc = acc.setdefault("xhs", {})
+        xfp = xhs_acc_raw.get("fans_portrait") or {}
+        if isinstance(xfp, dict) and any(xfp.get(k) for k in ("gender", "age", "city", "interest")):
+            def _xhs_p_list(arr):
+                return [{"label": str(it.get("title") or ""), "pct": _to_float(it.get("value")) or 0.0} for it in (arr or []) if isinstance(it, dict) and it.get("title")]
+            x_gender = _xhs_p_list(xfp.get("gender"))
+            xhs_acc["fans_portrait"] = {
+                "gender": x_gender,
+                "gender_summary": _extract_gender_summary(x_gender),
+                "age": _xhs_p_list(xfp.get("age")),
+                "city": _xhs_p_list(xfp.get("city"))[:8],
+                "interest": _xhs_p_list(xfp.get("interest"))[:8],
+            }
+        xfsrc = xhs_acc_raw.get("fans_source")
+        if isinstance(xfsrc, list) and xfsrc:
+            raw_vals = [(str(it.get("title") or ""), _to_float(it.get("value")) or 0.0) for it in xfsrc if isinstance(it, dict) and it.get("title")]
+            s_tot = sum(v for _, v in raw_vals) or 100.0
+            xhs_acc["fans_source"] = sorted(
+                [{"label": lbl, "pct": round(val * 100.0 / s_tot, 1) if s_tot != 100.0 else round(val, 1), "raw": val} for lbl, val in raw_vals if val > 0],
+                key=lambda x: x["pct"],
+                reverse=True,
+            )
 
     dy_raw = plats.get("douyin") or {}
     if dy_raw.get("status") == "ok" or dy_hist_details:
@@ -947,27 +1015,88 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                 "progress_analysis": progress_info,
                 "comments": comments_info,
                 "portrait_full": dy_portrait,
+                "gender_summary": _extract_gender_summary(dy_portrait.get("gender")),
                 "audience_topics": topics_pref,
                 "audience_prefs": aud_pref,
                 "audience_search_kws": aud_search_kws,
             }
+            if dy_rep["extra"]["gender_summary"]:
+                dy_rep["gender_summary"] = dy_rep["extra"]["gender_summary"]
         dy_acc = acc.setdefault("dy", {})
         if dy_acc.get("rise_fans_7d") is None:
-            raw_dy_acc = dy_raw.get("account") or {}
-            metrics_list = (raw_dy_acc.get("dashboard_fans_7d") or {}).get("metrics") or (raw_dy_acc.get("dashboard_7d") or {}).get("metrics") or []
+            metrics_list = (dy_acc_raw.get("dashboard_fans_7d") or {}).get("metrics") or (dy_acc_raw.get("dashboard_7d") or {}).get("metrics") or []
             net_7d = next(
                 (_to_int(m.get("metric_value"), 0) for m in metrics_list if m.get("english_metric_name") == "net_fans_cnt"),
                 None,
             )
             if net_7d is not None:
                 dy_acc["rise_fans_7d"] = net_7d
+        # Account-level Douyin fans portrait & fans source from fans/summary/v2
+        dy_fsum = dy_acc_raw.get("fans_summary") or {}
+        if isinstance(dy_fsum, dict) and dy_fsum.get("gender_distribution"):
+            def _dy_fs_list(arr, lbl_map=None):
+                out_l = []
+                for it in (arr or []):
+                    if not isinstance(it, dict):
+                        continue
+                    raw_lbl = str(it.get("label") or "")
+                    lbl = (lbl_map or {}).get(raw_lbl, raw_lbl)
+                    val = _to_float(it.get("count"))
+                    if lbl and val is not None:
+                        out_l.append({"label": lbl, "pct": round(val, 1)})
+                return sorted(out_l, key=lambda x: x["pct"], reverse=True)
+            d_gender = _dy_fs_list(dy_fsum.get("gender_distribution"), {"male": "男性", "female": "女性"})
+            d_kws = [
+                {"kw": str(x.get("name") or ""), "val": _to_int(x.get("value"), 0)}
+                for x in ((dy_fsum.get("fans_portrait") or {}).get("like_item_keyword") or [])[:12]
+                if isinstance(x, dict) and x.get("name")
+            ]
+            dy_acc["fans_portrait"] = {
+                "gender": d_gender,
+                "gender_summary": _extract_gender_summary(d_gender),
+                "age": _dy_fs_list(dy_fsum.get("age_distribution")),
+                "city": _dy_fs_list(dy_fsum.get("city_distribution"))[:8],
+                "interest": _dy_fs_list(dy_fsum.get("fans_interest_distribution"))[:8],
+                "device": _dy_fs_list(dy_fsum.get("device_brand_distribution"))[:6],
+                "active": _dy_fs_list(dy_fsum.get("active_levels")),
+                "keywords": d_kws,
+            }
+            fl_raw = (dy_fsum.get("fans_portrait") or {}).get("from_label") or []
+            fl_tot = sum(_to_int(x.get("count"), 0) for x in fl_raw if isinstance(x, dict)) or 1
+            dy_sources = sorted(
+                [{"label": str(x.get("name") or ""), "count": _to_int(x.get("count"), 0),
+                  "pct": round(_to_int(x.get("count"), 0) * 100.0 / fl_tot, 1)}
+                 for x in fl_raw if isinstance(x, dict) and x.get("name") and _to_int(x.get("count"), 0) > 0],
+                key=lambda x: x["count"],
+                reverse=True,
+            )
+            if dy_sources:
+                dy_acc["fans_source"] = dy_sources
 
     wx_raw = plats.get("wechat_channels") or {}
-    if wx_raw.get("status") == "ok" or wx_hist_details:
+    if wx_raw.get("status") == "ok" or wx_hist_details or wx_acc_raw:
         wx_acc = acc.setdefault("wx", {})
-        td = ((wx_raw.get("account") or {}).get("all_post_total_7d") or {}).get("totalData") or {}
+        td = (wx_acc_raw.get("all_post_total_7d") or {}).get("totalData") or {}
         if td.get("follow") and wx_acc.get("rise_fans_7d") is None:
             wx_acc["rise_fans_7d"] = sum(_to_int(x, 0) for x in (td.get("follow") or []))
+        ft_tabs_acc = (wx_acc_raw.get("fans_trend") or {}).get("fansDataByTabtype") or []
+        if ft_tabs_acc:
+            wx_fsrcs = []
+            for it in ft_tabs_acc:
+                if not isinstance(it, dict):
+                    continue
+                tot_arr = it.get("total") or []
+                cnt = _to_int(tot_arr[-1], 0) if tot_arr else 0
+                if cnt > 0:
+                    wx_fsrcs.append({"label": str(it.get("tabTypeName") or "其他"), "count": cnt})
+            w_tot_f = sum(x["count"] for x in wx_fsrcs) or 1
+            for x in wx_fsrcs:
+                x["pct"] = round(x["count"] * 100.0 / w_tot_f, 1)
+            wx_fsrcs.sort(key=lambda x: x["count"], reverse=True)
+            if wx_fsrcs:
+                wx_acc["fans_source"] = wx_fsrcs
+        if not wx_acc.get("fans_portrait"):
+            wx_acc["fans_portrait_note"] = "视频号需 ≥100 粉后开放官方性别/年龄画像"
         wx_pd_map = {str(k): val for k, val in wx_hist_details.items() if isinstance(val, dict)}
         for v in videos:
             w_rep = v.get("wx")
@@ -1783,6 +1912,9 @@ def load_dashboard(data_root: Path) -> Dict[str, Any]:
     gzh_fans = int(gzh_info.get("fans") or 0)
     x_fans = int(x_info.get("fans") or 0)
     if gzh_info:
+        gzh_fp = gzh_info.get("fans_portrait") if isinstance(gzh_info.get("fans_portrait"), dict) else None
+        if gzh_fp and gzh_fp.get("gender") and not gzh_fp.get("gender_summary"):
+            gzh_fp = {**gzh_fp, "gender_summary": _extract_gender_summary(gzh_fp.get("gender"))}
         acc_sum["gzh"] = {
             "status": gzh_info.get("status") or "ok",
             "fans": gzh_fans,
@@ -1790,6 +1922,9 @@ def load_dashboard(data_root: Path) -> Dict[str, Any]:
             "delta_7d": gzh_info.get("delta_7d") or 0,
             "total_posts": gzh_info.get("total_posts") or len(gzh_info.get("items") or []),
             "account_name": gzh_info.get("account_name") or "",
+            "fans_portrait": gzh_fp,
+            "fans_source": gzh_info.get("fans_source") or [],
+            "fans_source_note": gzh_info.get("fans_source_note") or "",
         }
     if x_info:
         acc_sum["x"] = {
