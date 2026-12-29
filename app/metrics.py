@@ -448,7 +448,15 @@ def _build_video_diagnosis(v: Dict[str, Any], bm_all: Dict[str, Any]) -> Dict[st
     actions = _dedup(actions)[:3]
 
     if risk_flags or (br.get("limit_state")):
-        score_status, score_label = "risk", "风控"
+        score_status = "risk"
+        if risk_flags and all("小红书" in rf for rf in risk_flags) and not br.get("limit_state"):
+            score_label = "红书限流"
+        elif risk_flags and all("抖音" in rf for rf in risk_flags) and not br.get("limit_state"):
+            score_label = "抖音风控"
+        elif br.get("limit_state") and not risk_flags:
+            score_label = "B站限流"
+        else:
+            score_label = "风控"
     elif pts >= 2:
         score_status, score_label = "win", "跑赢"
     elif pts <= -2:
@@ -458,7 +466,10 @@ def _build_video_diagnosis(v: Dict[str, Any], bm_all: Dict[str, Any]) -> Dict[st
 
     quad = str(v.get("quadrant") or "").strip()
     if score_status == "risk":
-        summary_line = "先处理风控/状态异常，再评估内容漏斗。"
+        if score_label == "红书限流" and risk_flags:
+            summary_line = f"{risk_flags[0]}（抖音/视频号数据不受影响）。"
+        else:
+            summary_line = "先处理风控/状态异常，再评估内容漏斗。"
     elif score_status == "win":
         summary_line = f"核心指标跑赢均值，可复打同母题（{quad or '正向验证'}）。"
     elif score_status == "weak":
@@ -503,6 +514,32 @@ def _extract_gender_summary(gender_rows: Any) -> Optional[Dict[str, Any]]:
     if o_r >= 1.0:
         lbl += f" · 未知 {o_r:g}%"
     return {"female_pct": f_r, "male_pct": m_r, "other_pct": o_r, "label": lbl}
+
+
+def _extract_age_summary(age_rows: Any) -> Optional[Dict[str, Any]]:
+    """Return top age brackets sorted by share descending for table/header badges."""
+    if not isinstance(age_rows, list) or not age_rows:
+        return None
+    items: List[Dict[str, Any]] = []
+    for it in age_rows:
+        if not isinstance(it, dict):
+            continue
+        lbl = str(it.get("label") or it.get("title") or it.get("key") or "").strip()
+        val = _to_float(it.get("pct") if it.get("pct") is not None else it.get("value"))
+        if not lbl or lbl == "未知" or val is None or val <= 0:
+            continue
+        items.append({"label": lbl, "pct": round(val, 1)})
+    if not items:
+        return None
+    items.sort(key=lambda x: x["pct"], reverse=True)
+    top = items[:3]
+    short_parts = [f"{x['label']} {round(x['pct'])}%" for x in top[:2]]
+    full_parts = [f"{x['label']} {x['pct']:g}%" for x in top]
+    return {
+        "top": top,
+        "short": " · ".join(short_parts),
+        "label": " · ".join(full_parts),
+    }
 
 
 def _merge_detail_maps(base: Dict[str, Any], older: Dict[str, Any]) -> Dict[str, Any]:
@@ -761,11 +798,14 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                     "sources_full": sources_full,
                     "portrait_full": portrait_full,
                     "gender_summary": _extract_gender_summary(portrait_full.get("gender")),
+                    "age_summary": _extract_age_summary(portrait_full.get("age")),
                     "daily_series": daily_series,
                     "diag5_text": {k: _strip_html_tags(val).replace("笔记诊断\n", "").replace("\n", " · ") for k, val in (nd_it.get("diag5_text") or {}).items()},
                 }
                 if xr["extra"]["gender_summary"]:
                     xr["gender_summary"] = xr["extra"]["gender_summary"]
+                if xr["extra"]["age_summary"]:
+                    xr["age_summary"] = xr["extra"]["age_summary"]
         # Account-level XHS fans portrait & fans source
         xhs_acc = acc.setdefault("xhs", {})
         xfp = xhs_acc_raw.get("fans_portrait") or {}
@@ -773,10 +813,11 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
             def _xhs_p_list(arr):
                 return [{"label": str(it.get("title") or ""), "pct": _to_float(it.get("value")) or 0.0} for it in (arr or []) if isinstance(it, dict) and it.get("title")]
             x_gender = _xhs_p_list(xfp.get("gender"))
+            x_age = sorted(_xhs_p_list(xfp.get("age")), key=lambda x: x["pct"], reverse=True)
             xhs_acc["fans_portrait"] = {
                 "gender": x_gender,
                 "gender_summary": _extract_gender_summary(x_gender),
-                "age": _xhs_p_list(xfp.get("age")),
+                "age": x_age,
                 "city": _xhs_p_list(xfp.get("city"))[:8],
                 "interest": _xhs_p_list(xfp.get("interest"))[:8],
             }
@@ -1016,12 +1057,15 @@ def _enrich_from_raw_snapshot(analysis: Dict[str, Any], snap_dir: Path, videos: 
                 "comments": comments_info,
                 "portrait_full": dy_portrait,
                 "gender_summary": _extract_gender_summary(dy_portrait.get("gender")),
+                "age_summary": _extract_age_summary(dy_portrait.get("age")),
                 "audience_topics": topics_pref,
                 "audience_prefs": aud_pref,
                 "audience_search_kws": aud_search_kws,
             }
             if dy_rep["extra"]["gender_summary"]:
                 dy_rep["gender_summary"] = dy_rep["extra"]["gender_summary"]
+            if dy_rep["extra"]["age_summary"]:
+                dy_rep["age_summary"] = dy_rep["extra"]["age_summary"]
         dy_acc = acc.setdefault("dy", {})
         if dy_acc.get("rise_fans_7d") is None:
             metrics_list = (dy_acc_raw.get("dashboard_fans_7d") or {}).get("metrics") or (dy_acc_raw.get("dashboard_7d") or {}).get("metrics") or []

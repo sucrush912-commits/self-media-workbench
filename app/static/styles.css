@@ -2916,7 +2916,10 @@ button.scope-tag:hover{filter:brightness(.95)}
 .fp-meta span{color:var(--muted);flex-shrink:0}
 .fp-meta b{color:var(--ink-2);font-weight:var(--fw-medium);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fp-tag-gender{background:#fdf2f8;color:#be185d;border-color:rgba(219,39,119,.2)}
+.fp-tag-age{background:#eff6ff;color:#1d4ed8;border-color:rgba(37,99,235,.2)}
 .lab-g-td{white-space:nowrap;min-width:104px}
+.lab-age-td{white-space:nowrap;min-width:136px}
+.lab-age-txt{color:var(--ink-2);font-weight:var(--fw-medium)}
 .lab-g-cell{display:flex;flex-direction:column;gap:3px}
 .lab-g-line{display:flex;align-items:center;gap:5px;font-size:var(--fs-xs);line-height:1.2}
 .lab-g-line em{font-style:normal;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:4px;background:var(--subtle);border:1px solid var(--border);color:var(--muted);font-size:10px;font-weight:var(--fw-bold);flex-shrink:0}

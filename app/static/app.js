@@ -7132,6 +7132,7 @@ function renderLabPlatXhs(cur, missInfo) {
         <h3 class="card-title">受众画像全量</h3>
         <div class="lab-kv-strip">
           ${(xr.gender_summary || ex.gender_summary) ? `<span class="tag fp-tag-gender">${h((xr.gender_summary || ex.gender_summary).label)}</span>` : ''}
+          ${(xr.age_summary || ex.age_summary) ? `<span class="tag fp-tag-age" title="${h((xr.age_summary || ex.age_summary).label)}">年龄 ${h((xr.age_summary || ex.age_summary).short)}</span>` : ''}
           <span class="tag ${String(pt.grade).includes('高纯') ? 'green' : (pt.grade ? 'amber' : '')}">${h(pt.grade || (Number(xr.views || 0) < 100 ? '观看不足100暂无画像' : '画像回算中'))}${pt.age_25_44_pct != null ? ` · 25-44岁 ${pct(pt.age_25_44_pct)}` : ''}${pt.tier1_overseas_pct != null ? ` · 一线海外 ${pct(pt.tier1_overseas_pct)}` : ''}</span>
         </div>
       </div>
@@ -7193,6 +7194,7 @@ function renderLabPlatDy(cur, missInfo) {
         <h3 class="card-title">${platLogo('dy', 'plat-logo-sm')}抖音独有指标</h3>
         <div class="lab-kv-strip">
           ${(dr.gender_summary || ex.gender_summary) ? `<span class="tag fp-tag-gender">${h((dr.gender_summary || ex.gender_summary).label)}</span>` : ''}
+          ${(dr.age_summary || ex.age_summary) ? `<span class="tag fp-tag-age" title="${h((dr.age_summary || ex.age_summary).label)}">年龄 ${h((dr.age_summary || ex.age_summary).short)}</span>` : ''}
           ${catLabels.length ? `<span class="tag blue">${h(catLabels.join(' · '))}</span>` : ''}
           ${ex.duration_sec ? `<span class="tag">${ex.duration_sec}s</span>` : ''}
           ${ex.review_status ? `<span class="tag ${ex.review_status === '已过审' ? 'green' : 'amber'}">${h(ex.review_status)}</span>` : ''}
@@ -7242,16 +7244,12 @@ function renderLabPlatDy(cur, missInfo) {
         <h3 class="card-title">受众画像全量（含 TGI 浓度）</h3>
         <div class="lab-kv-strip">
           ${(dr.gender_summary || ex.gender_summary) ? `<span class="tag fp-tag-gender">${h((dr.gender_summary || ex.gender_summary).label)}</span>` : ''}
-          ${ex.audience_topics?.length ? `<span class="card-note">偏好话题：${h(ex.audience_topics.slice(0, 4).join(' / '))}</span>` : ''}
+          ${(dr.age_summary || ex.age_summary) ? `<span class="tag fp-tag-age">${h((dr.age_summary || ex.age_summary).label)}</span>` : ''}
         </div>
       </div>
       ${(pf.gender?.length || pf.age?.length || pf.city_level?.length || pf.province?.length || pf.career?.length)
         ? `<div class="lab-dist-grid">${labDistBox('性别分布', pf.gender, 'is-dy')}${labDistBox('年龄分布', pf.age, 'is-dy')}${labDistBox('城市等级', pf.city_level, 'is-dy')}${labDistBox('省份 Top 8', pf.province, 'is-dy')}${labDistBox('职业 Top 8', pf.career, 'is-dy')}${labDistBox('活跃度 / 新老客', [...(pf.active || []), ...(pf.new_user || [])], 'is-dy')}</div>`
         : '<div class="lab-diag-empty">暂无受众画像数据</div>'}
-      ${(ex.audience_prefs?.length || ex.audience_search_kws?.length) ? `<div class="lab-2col" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
-        ${ex.audience_prefs?.length ? `<div><div class="card-note" style="margin-bottom:6px"><b>受众偏好分类：</b></div><div class="lab-kw-list">${ex.audience_prefs.map(pfItem => `<span class="tag">${h(pfItem.label)}${pfItem.sub ? `·${h(pfItem.sub)}` : ''} ${pfItem.pct}%</span>`).join('')}</div></div>` : ''}
-        ${ex.audience_search_kws?.length ? `<div><div class="card-note" style="margin-bottom:6px"><b>受众近期常搜词：</b></div><div class="lab-kw-list">${ex.audience_search_kws.map(sk => `<span class="tag blue">${h(sk.kw)} · ${compact(sk.cnt)}</span>`).join('')}</div></div>` : ''}
-      </div>` : ''}
     </div>
 
     ${cmpRows.length ? `<div class="card">
@@ -7473,9 +7471,13 @@ function renderAccountFansPortraitCard(accSum, focusPlat) {
     const hasAnything = Boolean(gs || srcs.length || info.fans_portrait_note || info.fans > 0);
     if (!hasAnything) return '';
     const isFocus = focusPlat && focusPlat === d.key;
-    const ageTop = (fp?.age || []).filter(x => x.label && x.label !== '未知').slice(0, 2).map(x => `${x.label} ${x.pct}%`).join(' · ');
+    const ageTop = [...(fp?.age || [])]
+      .filter(x => x.label && x.label !== '未知' && Number(x.pct || 0) > 0)
+      .sort((a, b) => Number(b.pct || 0) - Number(a.pct || 0))
+      .slice(0, 2)
+      .map(x => `${x.label} ${x.pct}%`)
+      .join(' · ');
     const cityTop = (fp?.city || []).slice(0, 3).map(x => `${x.label}${x.pct != null ? ` ${x.pct}%` : ''}`).join(' / ');
-    const intTop = (fp?.interest || []).slice(0, 3).map(x => `${x.label} ${x.pct}%`).join(' / ');
     const extraTags = [];
     if (fp?.device?.[0]) extraTags.push(`${fp.device[0].label} ${fp.device[0].pct}%`);
     if (fp?.active?.[0]) extraTags.push(`${fp.active[0].label}活跃 ${fp.active[0].pct}%`);
@@ -7500,10 +7502,9 @@ function renderAccountFansPortraitCard(accSum, focusPlat) {
             </div>`).join('')}</div>`
           : '<div class="fp-note-box">暂无粉丝来源明细</div>'}
       </div>
-      ${(ageTop || cityTop || intTop || extraTags.length) ? `<div class="fp-meta">
+      ${(ageTop || cityTop || extraTags.length) ? `<div class="fp-meta">
         ${ageTop ? `<div><span>年龄</span><b>${h(ageTop)}</b></div>` : ''}
         ${cityTop ? `<div><span>地域</span><b>${h(cityTop)}</b></div>` : ''}
-        ${intTop ? `<div><span>兴趣</span><b>${h(intTop)}</b></div>` : ''}
         ${extraTags.length ? `<div><span>特征</span><b>${h(extraTags.join(' · '))}</b></div>` : ''}
       </div>` : ''}
     </div>`;
@@ -7513,9 +7514,9 @@ function renderAccountFansPortraitCard(accSum, focusPlat) {
     <div class="card-head" style="flex-wrap:wrap;gap:8px">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
         <h3 class="card-title">全平台粉丝画像与来源</h3>
-        <span class="tag blue">男女比例 · 获粉来源 · 核心画像</span>
+        <span class="tag blue">男女比例 · 获粉来源 · 年龄地域</span>
       </div>
-      <span class="card-note">自动随后台采集同步更新；下方作品表同步展示每条视频男女比</span>
+      <span class="card-note">全号存量粉丝画像（下方作品表同步标注每条视频男女比与年龄层）</span>
     </div>
     <div class="fp-grid">${cards.join('')}</div>
   </div>`;
@@ -7542,6 +7543,25 @@ function fmtVideoGenderCell(r, plat) {
     return `<span class="lab-g-na" title="小红书单条观看不足100时，官方后台暂不开放受众画像">${r.xV < 100 ? '&lt;100播' : '—'}</span>`;
   }
   return '<span class="lab-g-na" title="微信视频号后台暂未开放单条视频性别画像">未开放</span>';
+}
+
+function fmtVideoAgeCell(r, plat) {
+  const mkLine = (tag, ag, useFull = false) => `<div class="lab-g-line" title="${h(ag.label || ag.short || '')}">${tag ? `<em>${tag}</em>` : ''}<span class="lab-age-txt">${h(useFull ? (ag.label || ag.short) : (ag.short || ag.label))}</span></div>`;
+  if (plat === 'all') {
+    const lines = [];
+    if (r.dAge) lines.push(mkLine('抖', r.dAge, false));
+    if (r.xAge) lines.push(mkLine('红', r.xAge, false));
+    else if (r.v?.xhs && r.xV < 100) lines.push('<div class="lab-g-line"><em>红</em><span class="lab-g-na">&lt;100播</span></div>');
+    return lines.length ? `<div class="lab-g-cell">${lines.join('')}</div>` : '<span class="lab-g-na">—</span>';
+  }
+  if (plat === 'dy') {
+    return r.dAge ? `<div class="lab-g-cell">${mkLine('', r.dAge, true)}</div>` : '<span class="lab-g-na">—</span>';
+  }
+  if (plat === 'xhs') {
+    if (r.xAge) return `<div class="lab-g-cell">${mkLine('', r.xAge, true)}</div>`;
+    return `<span class="lab-g-na" title="小红书单条观看不足100时，官方后台暂不开放年龄画像">${r.xV < 100 ? '&lt;100播' : '—'}</span>`;
+  }
+  return '<span class="lab-g-na" title="微信视频号后台暂未开放单条视频年龄画像">未开放</span>';
 }
 
 function renderLabOverviewBoard(videos, curId) {
@@ -7629,6 +7649,8 @@ function renderLabOverviewBoard(videos, curId) {
         ctr: xr.ctr_pct,
         xGender: xr.gender_summary || xr.extra?.gender_summary || null,
         dGender: dr.gender_summary || dr.extra?.gender_summary || null,
+        xAge: xr.age_summary || xr.extra?.age_summary || null,
+        dAge: dr.age_summary || dr.extra?.age_summary || null,
         dyInter: dInter != null ? Number(dInter.toFixed(2)) : null,
         wxSpread: wSpread != null ? Number(wSpread.toFixed(2)) : null,
         allInter: allInter != null ? Number(allInter.toFixed(2)) : null,
@@ -7795,8 +7817,8 @@ function renderLabOverviewBoard(videos, curId) {
             ${isTextPlat
               ? `<th class="num-col">${labBoardPlat === 'gzh' ? '阅读' : '查看'}</th><th class="num-col">点赞</th><th class="num-col">${labBoardPlat === 'gzh' ? '收藏' : '回复'}</th><th class="num-col">涨粉</th>`
               : (labBoardPlat === 'all'
-                ? `<th class="num-col">全端播放</th><th class="num-col">抖音</th><th class="num-col">小红书</th><th class="num-col">视频号</th><th class="num-col">赞 / 藏</th><th class="num-col">涨粉</th><th>男女比</th>`
-                : `<th class="num-col">${platTitle}播放</th><th class="num-col">${platCol5Head}</th><th class="num-col">赞 / 藏</th><th class="num-col">涨粉</th><th>男女比</th>`)}
+                ? `<th class="num-col">全端播放</th><th class="num-col">抖音</th><th class="num-col">小红书</th><th class="num-col">视频号</th><th class="num-col">赞 / 藏</th><th class="num-col">涨粉</th><th>男女比</th><th>年龄层</th>`
+                : `<th class="num-col">${platTitle}播放</th><th class="num-col">${platCol5Head}</th><th class="num-col">赞 / 藏</th><th class="num-col">涨粉</th><th>男女比</th><th>年龄层</th>`)}
             <th>状态</th>
           </tr>
         </thead>
@@ -7824,13 +7846,15 @@ function renderLabOverviewBoard(videos, curId) {
                      <td class="num-col num">${r.v?.wx ? fmtNum(r.wV) : '—'}</td>
                      <td class="num-col num">${fmtNum(r.likes)} / ${fmtNum(r.favs)}</td>
                      <td class="num-col num">${r.fans ? '+' + fmtNum(r.fans) : '0'}</td>
-                     <td class="lab-g-td">${fmtVideoGenderCell(r, 'all')}</td>`
+                     <td class="lab-g-td">${fmtVideoGenderCell(r, 'all')}</td>
+                     <td class="lab-age-td">${fmtVideoAgeCell(r, 'all')}</td>`
                   : `<td class="num-col num"><b>${fmtNum(r.views)}</b></td>
                      <td class="num-col num">${labBoardPlat === 'xhs' ? (r.ctr != null ? r.ctr + '%' : '—') : (labBoardPlat === 'dy' ? (r.dyInter != null ? r.dyInter + '%' : '—') : (r.wxSpread != null ? r.wxSpread + '%' : '—'))}</td>
                      <td class="num-col num">${fmtNum(r.likes)} / ${fmtNum(r.favs)}</td>
                      <td class="num-col num">${r.fans ? '+' + fmtNum(r.fans) : '0'}</td>
-                     <td class="lab-g-td">${fmtVideoGenderCell(r, labBoardPlat)}</td>`)}
-              <td><span class="tag tag-xs ${r.statusCls}">${h(r.statusLabel)}</span></td>
+                     <td class="lab-g-td">${fmtVideoGenderCell(r, labBoardPlat)}</td>
+                     <td class="lab-age-td">${fmtVideoAgeCell(r, labBoardPlat)}</td>`)}
+              <td><span class="tag tag-xs ${r.statusCls}" title="${h((r.v?.risk_flags || []).join('；') || r.v?.diagnosis?.summary_line || '')}">${h(r.statusLabel)}</span></td>
             </tr>`).join('')}
         </tbody>
       </table>
@@ -7893,7 +7917,7 @@ function renderLab() {
         return `<button class="vid-nav-btn ${v.id === cur.id ? 'active' : ''}" data-diag="${h(v.id)}">
           ${v.cover_url ? `<img src="${h(v.cover_url)}" alt="">` : '<div style="width:40px;height:53px;border-radius:8px;background:#e5e7eb;flex-shrink:0"></div>'}
           <div style="flex:1;min-width:0">
-            <div style="display:flex;align-items:center;gap:5px"><b class="vn-id">${h(v.id)}</b><span class="tag tag-xs ${vCls}">${h(vTag)}</span>${v.stat_frozen ? '<span class="tag tag-xs">归档</span>' : ''}</div>
+            <div style="display:flex;align-items:center;gap:5px"><b class="vn-id">${h(v.id)}</b><span class="tag tag-xs ${vCls}" title="${h((v.risk_flags || []).join('；') || vd.summary_line || '')}">${h(vTag)}</span>${v.stat_frozen ? '<span class="tag tag-xs">归档</span>' : ''}</div>
             <div class="vn-title">${h(v.title)}</div>
             <div class="vn-sub">${vHasData ? `抖 ${v.dy ? compact(v.dy.plays) : '—'} · 红 ${compact(v.xhs?.views)} · 视 ${compact(v.wx?.plays)}` : `${h(shortDate(v.publish_date) || '近期')} · 待采集`}</div>
           </div>
